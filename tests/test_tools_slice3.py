@@ -175,7 +175,13 @@ async def test_list_docs_skips_ignored_dirs_and_blocks_traversal(tmp_path: Path)
     root_out = await tool.execute(ListDocsArgs(subdir="."), ctx)
     listed = root_out.output.splitlines()
     assert listed == ["README.md", "docs/design/tools.md"]
-    assert root_out.metadata == {"subdir": ".", "count": 2}
+    assert root_out.metadata == {
+        "subdir": ".",
+        "count": 2,
+        "total": 2,
+        "truncated": False,
+        "next_cursor": None,
+    }
 
     sub_out = await tool.execute(ListDocsArgs(subdir="docs"), ctx)
     assert sub_out.output == "docs/design/tools.md"
@@ -212,25 +218,29 @@ async def test_read_docs_pagination_metadata_traversal_and_missing_hints(tmp_pat
     assert "1: Line 1" in page1.output
     assert "4: Line 4" in page1.output
     assert "5: Line 5" not in page1.output
-    assert "start_line=5" in page1.output
-    assert page1.metadata == {
-        "doc_path": "docs/guide.md",
-        "start_line": 1,
-        "end_line": 4,
-        "total_lines": 10,
-        "truncated": True,
-    }
+    assert "cursor='5:0'" in page1.output
+    assert page1.metadata["doc_path"] == "docs/guide.md"
+    assert page1.metadata["start_line"] == 1
+    assert page1.metadata["end_line"] == 4
+    assert page1.metadata["total_lines"] == 10
+    assert page1.metadata["truncated"] is True
+    assert page1.metadata["next_cursor"] == "5:0"
+    assert page1.metadata["cursor"] == "1:0"
+    assert page1.metadata["returned_chars"] > 0
+    assert page1.metadata["remaining_chars"] > 0
 
     page2 = await tool.execute(ReadDocsArgs(path="docs/guide.md", start_line=5, max_lines=10), ctx)
     assert "5: Line 5" in page2.output
     assert "10: Line 10" in page2.output
-    assert page2.metadata == {
-        "doc_path": "docs/guide.md",
-        "start_line": 5,
-        "end_line": 10,
-        "total_lines": 10,
-        "truncated": False,
-    }
+    assert page2.metadata["doc_path"] == "docs/guide.md"
+    assert page2.metadata["start_line"] == 5
+    assert page2.metadata["end_line"] == 10
+    assert page2.metadata["total_lines"] == 10
+    assert page2.metadata["truncated"] is False
+    assert page2.metadata["next_cursor"] is None
+    assert page2.metadata["cursor"] == "5:0"
+    assert page2.metadata["returned_chars"] > 0
+    assert page2.metadata["remaining_chars"] == 0
 
     # Traversal via '..'
     with pytest.raises(ToolExecutionError) as rel_exc:
