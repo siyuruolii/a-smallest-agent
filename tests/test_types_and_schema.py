@@ -74,7 +74,19 @@ def test_tool_result_to_llm_content_and_failure_output_invariant() -> None:
     long_res = ToolResult(tool_call_id="c1", tool_name="calculator", ok=True, output="x" * 20)
     truncated = long_res.to_llm_content(max_chars=10)
     assert truncated.startswith("x" * 10)
-    assert "truncated 10 chars" in truncated
+    assert "[TRUNCATED: omitted 10 chars;" in truncated
+
+    cursor_res = ToolResult(
+        tool_call_id="c1b",
+        tool_name="read_docs",
+        ok=True,
+        output="y" * 20,
+        metadata={"next_cursor": "12:0"},
+    )
+    truncated_cursor = cursor_res.to_llm_content(max_chars=10)
+    assert truncated_cursor.startswith("y" * 10)
+    assert "[TRUNCATED: omitted 10 chars;" in truncated_cursor
+    assert "12:0" in truncated_cursor
 
     # Failed result forces output="" even if constructed with non-empty output
     err_res = ToolResult(
@@ -164,8 +176,13 @@ def test_validate_protocol_sequence_valid_and_invalid_cases() -> None:
 def test_session_entry_union_roundtrip() -> None:
     adapter = TypeAdapter(SessionEntry)
     entries = [
-        SessionHeaderEntry(session_id="s1", title="Demo"),
-        MessageEntry(message=UserMessage(content="hello")),
+        SessionHeaderEntry(
+            session_id="s1",
+            title="Demo",
+            system_prompt="Frozen sys prompt",
+            context_window_tokens=64000,
+        ),
+        MessageEntry(message=UserMessage(content="hello", reminders=["[Memory] [user_input | t] fact"])),
         CompactionEntry(summary="sum", first_kept_entry_id="e2", compacted_count=3),
         MemoryEntry(content="User prefers metric units", source="session:s1"),
     ]
@@ -173,6 +190,41 @@ def test_session_entry_union_roundtrip() -> None:
         raw = entry.model_dump_json()
         restored = adapter.validate_json(raw)
         assert restored == entry
+
+    # Legacy session_header JSON without system_prompt/context_window_tokens deserializes cleanly.
+    legacy_header = adapter.validate_json(
+        '{"type":"session_header","session_id":"legacy_s","title":"Old","created_at":"2026-12-01T00:00:00Z"}'
+    )
+    assert isinstance(legacy_header, SessionHeaderEntry)
+    assert legacy_header.system_prompt == ""
+    assert legacy_header.context_window_tokens is None
+
+
+def test_user_message_to_llm_content_preserves_pure_content() -> None:
+    plain = UserMessage(content="Hello world")
+    assert plain.reminders == []
+    assert plain.to_llm_content() == "Hello world"
+
+    with_reminders = UserMessage(
+        content="Check status",
+        reminders=["[Todos] 1 open (0 done): todo_1: Verify", "[Previous Turn] status=interrupted"],
+    )
+    assert with_reminders.content == "Check status"
+    rendered = with_reminders.to_llm_content()
+    assert rendered == (
+        "Check status\n\n"
+        "<system-reminder>\n"
+        "- [Todos] 1 open (0 done): todo_1: Verify\n"
+        "- [Previous Turn] status=interrupted\n"
+        "</system-reminder>"
+    )
+
+    with_compaction = with_reminders.to_llm_content(
+        compaction_block="<compaction_summary>\nPrior work\n</compaction_summary>"
+    )
+    assert with_compaction.startswith("<compaction_summary>\nPrior work\n</compaction_summary>\n\nCheck status")
+    assert "<system-reminder>" in with_compaction
+    assert with_reminders.content == "Check status"
 
 
 def test_tool_registry_accepts_flat_nullable_and_sanitizes_schema() -> None:

@@ -406,7 +406,12 @@ async def run_loop(
     """Stateless 4-step agent loop yielding symmetric AgentEvent lifecycle events."""
     validate_protocol_sequence(ctx.history)
     policy = permission_policy or AllowAllPermissionPolicy()
-    user_message = UserMessage(content=ctx.user_input)
+    effective_user_input = (
+        f"{ctx.user_compaction_block.strip()}\n\n{ctx.user_input}"
+        if ctx.user_compaction_block.strip()
+        else ctx.user_input
+    )
+    user_message = UserMessage(content=effective_user_input, reminders=list(ctx.user_reminders))
     conversation: list[Message] = [*ctx.history, user_message]
     new_messages: list[Message] = [user_message]
     tool_definitions = registry.definitions()

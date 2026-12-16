@@ -560,3 +560,30 @@ async def test_openai_adapter_integrates_with_run_loop(tmp_path: Any) -> None:
     assert turn_end.result.status == "completed"
     assert turn_end.result.final_answer == "The answer is 42."
     assert turn_end.result.usage.total_tokens == 15
+
+
+def test_build_messages_renders_user_reminders_deterministically() -> None:
+    cfg = AgentConfig(_env_file=None, openai_model="gpt-4o-mini")
+    adapter = OpenAIAdapter(settings=cfg, client=_FakeAsyncOpenAI([]))
+    u_plain = UserMessage(content="Plain input")
+    u_rem = UserMessage(
+        content="Follow up",
+        reminders=["[Memory] [user_input | 2026-12-16T00:00:00+00:00] Prefer terse answers"],
+    )
+    req = LLMRequest(
+        system_prompt="Frozen sys",
+        messages=[
+            u_plain,
+            AssistantMessage(content="Ok"),
+            u_rem,
+        ],
+    )
+    wire = adapter.build_messages(req)
+    assert wire == [
+        {"role": "system", "content": "Frozen sys"},
+        {"role": "user", "content": "Plain input"},
+        {"role": "assistant", "content": "Ok"},
+        {"role": "user", "content": u_rem.to_llm_content()},
+    ]
+    assert "<system-reminder>" in wire[3]["content"]
+    assert u_rem.content == "Follow up"

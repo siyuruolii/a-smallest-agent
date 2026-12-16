@@ -582,3 +582,129 @@ def test_harness_accepts_config_overrides_and_reads_empty_traces(tmp_path: Path)
     assert harness.read_traces("missing-session") == []
     assert harness.get_chat_history("missing-session") == []
     assert harness.list_sessions() == []
+
+
+def test_session_store_header_snapshot_and_load_todos_snapshot(tmp_path: Path) -> None:
+    store = SessionStore(tmp_path)
+    created = store.create_session(
+        title="Frozen",
+        session_id="s_hdr",
+        system_prompt="Frozen Header Prompt",
+        context_window_tokens=65536,
+    )
+    assert created.system_prompt == "Frozen Header Prompt"
+    assert created.context_window_tokens == 65536
+    ensured = store.ensure_session(
+        "s_hdr",
+        title="Ignored",
+        system_prompt="Different Prompt",
+        context_window_tokens=1000,
+    )
+    assert ensured.system_prompt == "Frozen Header Prompt"
+    assert ensured.context_window_tokens == 65536
+
+    assert store.load_todos_snapshot("s_hdr") == []
+    todos_file = store.session_path("s_hdr").parent / "todos.json"
+    todos_file.write_text(
+        '{"next_seq": 2, "items": [{"id": "todo_1", "title": "Check store", "status": "open"}]}\n',
+        encoding="utf-8",
+    )
+    snap = store.load_todos_snapshot("s_hdr")
+    assert snap == [{"id": "todo_1", "title": "Check store", "status": "open"}]
+
+    with pytest.raises(ValueError):
+        store.load_todos_snapshot("../escape")
+
+
+async def test_abnormal_previous_turn_reminders_for_error_max_steps_and_interrupted(
+    tmp_path: Path,
+) -> None:
+    # 1. Error turn -> next turn gets [Previous Turn] error reminder; turn after that clears it.
+    adapter_err = FakeAdapter(
+        steps=[
+            [ProviderError("STREAM_BROKEN", "Upstream drop", retryable=False, partial=False)],
+            AssistantDone(text="Recovered.", finish_reason="stop"),
+            AssistantDone(text="Normal follow-up.", finish_reason="stop"),
+        ]
+    )
+    harness_err = AgentHarness(tmp_path, adapter_err, system_prompt="Sys")
+    r_err, _ = await harness_err.run_turn("s_abn_err", "Turn 1 fails")
+    assert r_err.status == "error"
+
+    r_rec, _ = await harness_err.run_turn("s_abn_err", "Turn 2 recovers")
+    assert r_rec.status == "completed"
+    u2 = adapter_err.requests[1].messages[-1]
+    assert isinstance(u2, UserMessage)
+    assert u2.content == "Turn 2 recovers"
+    assert any("[Previous Turn]" in rem and "status=error" in rem and "STREAM_BROKEN" in rem for rem in u2.reminders)
+
+    r_ok, _ = await harness_err.run_turn("s_abn_err", "Turn 3 normal")
+    assert r_ok.status == "completed"
+    u3 = adapter_err.requests[2].messages[-1]
+    assert isinstance(u3, UserMessage)
+    assert u3.reminders == []
+
+    # 2. max_steps turn -> next turn gets [Previous Turn] max_steps reminder.
+    tc = ToolCall(
+        id="tc_max_1",
+        name="calculator",
+        arguments={"expression": "1 + 1"},
+        raw_arguments='{"expression":"1 + 1"}',
+    )
+    adapter_max = FakeAdapter(
+        steps=[
+            AssistantDone(text="", tool_calls=[tc], finish_reason="tool_calls"),
+            AssistantDone(text="Done after max_steps.", finish_reason="stop"),
+        ]
+    )
+    harness_max = AgentHarness(tmp_path, adapter_max, system_prompt="Sys")
+    r_max, _ = await harness_max.run_turn("s_abn_max", "Loop", max_steps=1)
+    assert r_max.status == "max_steps"
+
+    r_after_max, _ = await harness_max.run_turn("s_abn_max", "Continue")
+    assert r_after_max.status == "completed"
+    u_after_max = adapter_max.requests[1].messages[-1]
+    assert isinstance(u_after_max, UserMessage)
+    assert any("[Previous Turn]" in rem and "status=max_steps" in rem for rem in u_after_max.reminders)
+
+    # 3. Interrupted turn -> persisted on disk MessageEntry with pure content & reminder.
+    started = asyncio.Event()
+    release = asyncio.Event()
+    registry = build_default_registry()
+    registry.register(_BlockingTool(started, release))
+    tc_block = ToolCall(
+        id="tc_blk",
+        name="blocking_step",
+        arguments={"label": "wait"},
+        raw_arguments='{"label":"wait"}',
+    )
+    adapter_int = FakeAdapter(
+        steps=[
+            AssistantDone(text="", tool_calls=[tc_block], finish_reason="tool_calls"),
+            AssistantDone(text="Resumed.", finish_reason="stop"),
+        ]
+    )
+    harness_int = AgentHarness(tmp_path, adapter_int, registry=registry)
+    stream = harness_int.stream_turn("s_abn_int", "Block")
+
+    async def _do_cancel() -> None:
+        await started.wait()
+        stream.cancel("用户中断")
+
+    cancel_task = asyncio.create_task(_do_cancel())
+    async for _ in stream:
+        pass
+    await cancel_task
+    assert stream.result is not None and stream.result.status == "interrupted"
+
+    r_after_int, _ = await harness_int.run_turn("s_abn_int", "Continue after cancel")
+    assert r_after_int.status == "completed"
+    u_after_int = adapter_int.requests[1].messages[-1]
+    assert isinstance(u_after_int, UserMessage)
+    assert any("[Previous Turn]" in rem and "status=interrupted" in rem for rem in u_after_int.reminders)
+    chat_hist = harness_int.get_chat_history("s_abn_int")
+    persisted_u2 = [
+        e.message for e in chat_hist if isinstance(e, MessageEntry) and isinstance(e.message, UserMessage)
+    ][-1]
+    assert persisted_u2.content == "Continue after cancel"
+    assert persisted_u2.reminders == u_after_int.reminders

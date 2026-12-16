@@ -96,23 +96,34 @@ async def test_multiturn_compaction_folding_and_fixed_slot_ordering(tmp_path: Pa
     assert len(message_entries) == 24
     validate_protocol_sequence([e.message for e in message_entries])
 
-    # Inspect the final LLMRequest (turn 12) for strict slot ordering & window budget.
+    # Inspect the final LLMRequest (turn 12) for frozen system_prompt & append-only compaction/reminder layout.
     final_req = adapter.requests[-1]
     validate_protocol_sequence(final_req.messages)
+    assert final_req.system_prompt == "Base System Prompt"
+    assert "## Memory" not in final_req.system_prompt
+    assert "## Conversation Summary" not in final_req.system_prompt
+
     user_msgs_in_window = [m for m in final_req.messages if isinstance(m, UserMessage)]
     # At most max_recent_turns (4) historical turns plus the incoming turn 12 user message.
     assert len(user_msgs_in_window[:-1]) <= 4
     assert user_msgs_in_window[-1].content.startswith("第 12 个问题")
 
-    base_pos = final_req.system_prompt.index("Base System Prompt")
-    mem_pos = final_req.system_prompt.index("## Memory")
-    sum_pos = final_req.system_prompt.index("## Conversation Summary")
-    assert base_pos < mem_pos < sum_pos
-    assert f"[{memories[0].source} | " in final_req.system_prompt
-    assert "记住：以后回答我都要简明扼要" in final_req.system_prompt
-    # Earlier turns folded into the summary remain present.
-    assert "第 2 个问题" in final_req.system_prompt
-    assert "第 7 个问题" in final_req.system_prompt
+    # Compaction summary is merged onto the first kept UserMessage in memory only.
+    first_kept_content = user_msgs_in_window[0].to_llm_content()
+    assert "<compaction_summary>" in first_kept_content
+    assert "第 2 个问题" in first_kept_content
+    assert "第 7 个问题" in first_kept_content
+
+    # Recalled memory is injected via <system-reminder> on the incoming UserMessage.
+    active_user_wire = user_msgs_in_window[-1].to_llm_content()
+    assert "<system-reminder>" in active_user_wire
+    assert f"[Memory] [{memories[0].source} | " in active_user_wire
+    assert "记住：以后回答我都要简明扼要" in active_user_wire
+
+    # Disk MessageEntries remain completely untouched (no <compaction_summary> written to history).
+    for entry in message_entries:
+        if isinstance(entry.message, UserMessage):
+            assert "<compaction_summary>" not in entry.message.content
 
 
 def test_compaction_triggers_on_max_history_chars_and_keeps_atomic_pairs(tmp_path: Path) -> None:
@@ -220,12 +231,13 @@ async def test_tool_pruning_preserves_anchors_for_followup_6_plus_turns_later(
 
             if isinstance(last_msg, UserMessage) and "Complete the early architecture todo" in last_msg.content:
                 self.turn_counter = 8
-                # Resolve todo_1 and doc_path from pruned older ToolMessages in req.messages.
+                # Historical ToolMessages remain append-only and unmutated (pruned=False) for prefix-cache invariance.
                 tool_msgs = [m for m in req.messages if isinstance(m, ToolMessage)]
                 assert len(tool_msgs) == 2
-                assert all(m.pruned is True for m in tool_msgs)
+                assert all(m.pruned is False for m in tool_msgs)
                 read_tool_msg, todo_tool_msg = tool_msgs
                 assert "docs/architecture.md" in read_tool_msg.output
+                assert "Line 25: architecture detail" in read_tool_msg.output
                 assert read_tool_msg.metadata["doc_path"] == "docs/architecture.md"
                 assert "todo_1" in todo_tool_msg.output
                 assert todo_tool_msg.metadata["todo_id"] == "todo_1"
@@ -331,9 +343,17 @@ async def test_restart_reconstruction_memory_dedup_and_chat_history_filtering(
 
     rebuilt_req = adapter_2.requests[0]
     validate_protocol_sequence(rebuilt_req.messages)
-    assert "## Memory" in rebuilt_req.system_prompt
-    assert "notes.md" in rebuilt_req.system_prompt
-    assert "tool:read_docs" in rebuilt_req.system_prompt
+    assert rebuilt_req.system_prompt == "Base Prompt"
+    assert "## Memory" not in rebuilt_req.system_prompt
+
+    active_user = rebuilt_req.messages[-1]
+    assert isinstance(active_user, UserMessage)
+    assert active_user.content == "notes.md 里有什么？"
+    rendered_user = active_user.to_llm_content()
+    assert "<system-reminder>" in rendered_user
+    assert "[Memory]" in rendered_user
+    assert "notes.md" in rendered_user
+    assert "tool:read_docs" in rendered_user
 
     # get_chat_history(include_compaction=False) excludes ToolMessage, MemoryEntry, and CompactionEntry.
     harness_2.store.append_entry(
@@ -439,3 +459,218 @@ def test_session_modules_enforce_one_way_dependency_boundaries() -> None:
         for imp in _extract_imports(Path(mod.__file__)):
             for prefix in forbidden_prefixes:
                 assert not imp.startswith(prefix), f"{mod.__name__} must not import {imp}"
+
+
+async def test_frozen_system_prompt_across_restarts_and_legacy_fallback(tmp_path: Path) -> None:
+    adapter_1 = FakeAdapter(steps=[AssistantDone(text="Turn 1 ok", finish_reason="stop")])
+    harness_1 = AgentHarness(tmp_path, adapter_1, system_prompt="Frozen Prompt V1")
+    await harness_1.run_turn("s_frozen", "hello")
+
+    entries = harness_1.get_entries("s_frozen")
+    header = entries[0]
+    assert isinstance(header, SessionHeaderEntry)
+    assert header.system_prompt == "Frozen Prompt V1"
+
+    # Restart with a different default system_prompt: existing session MUST keep Frozen Prompt V1.
+    adapter_2 = FakeAdapter(steps=[AssistantDone(text="Turn 2 ok", finish_reason="stop")])
+    harness_2 = AgentHarness(tmp_path, adapter_2, system_prompt="New Global Prompt V2")
+    await harness_2.run_turn("s_frozen", "follow up")
+    assert adapter_2.requests[0].system_prompt == "Frozen Prompt V1"
+
+    # Legacy session.jsonl without system_prompt field (system_prompt == "") falls back to base_system_prompt.
+    store = SessionStore(tmp_path)
+    legacy_path = store.session_path("s_legacy")
+    legacy_path.parent.mkdir(parents=True, exist_ok=True)
+    legacy_path.write_text(
+        '{"type":"session_header","entry_id":"h1","timestamp":"2026-12-01T00:00:00Z",'
+        '"session_id":"s_legacy","title":"Legacy","created_at":"2026-12-01T00:00:00Z"}\n'
+        '{"type":"message","entry_id":"m1","timestamp":"2026-12-01T00:00:01Z",'
+        '"message":{"role":"user","content":"old q","timestamp":"2026-12-01T00:00:01Z"}}\n'
+        '{"type":"message","entry_id":"m2","timestamp":"2026-12-01T00:00:02Z",'
+        '"message":{"role":"assistant","content":"old a","tool_calls":[],"interrupted":false,"timestamp":"2026-12-01T00:00:02Z"}}\n',
+        encoding="utf-8",
+    )
+    adapter_3 = FakeAdapter(steps=[AssistantDone(text="Legacy ok", finish_reason="stop")])
+    harness_3 = AgentHarness(tmp_path, adapter_3, system_prompt="Fallback Prompt V2")
+    res_legacy, _ = await harness_3.run_turn("s_legacy", "new q")
+    assert res_legacy.status == "completed"
+    assert adapter_3.requests[0].system_prompt == "Fallback Prompt V2"
+
+
+async def test_prefix_cache_invariance_across_multiturn_tools_and_reminders(tmp_path: Path) -> None:
+    cfg = load_config(openai_api_key="sk-test", max_tool_output_chars=8000)
+    oa = OpenAIAdapter(settings=cfg)
+
+    tc_calc = ToolCall(
+        id="call_c1",
+        name="calculator",
+        arguments={"expression": "21 * 2"},
+        raw_arguments='{"expression":"21 * 2"}',
+    )
+    tc_todo = ToolCall(
+        id="call_t1",
+        name="todo_add",
+        arguments={"title": "Verify prefix cache"},
+        raw_arguments='{"title":"Verify prefix cache"}',
+    )
+    adapter_1 = FakeAdapter(
+        steps=[
+            # Turn 1: calculator tool call -> final answer
+            AssistantDone(text="", tool_calls=[tc_calc], finish_reason="tool_calls"),
+            AssistantDone(text="21 * 2 = 42.", finish_reason="stop"),
+            # Turn 2: todo_add tool call -> final answer
+            AssistantDone(text="", tool_calls=[tc_todo], finish_reason="tool_calls"),
+            AssistantDone(text="Added todo_1.", finish_reason="stop"),
+            # Turn 3: plain answer (sees [Todos] reminder from Turn 2 todo_add)
+            AssistantDone(text="Noted todo_1.", finish_reason="stop"),
+            # Turn 4: plain answer (no todo change in Turn 3 -> NO [Todos] spam)
+            AssistantDone(text="All clear.", finish_reason="stop"),
+        ]
+    )
+    harness_1 = AgentHarness(tmp_path, adapter_1, config=cfg, system_prompt="Static Sys")
+
+    await harness_1.run_turn("s_prefix", "Compute 21 * 2")
+    await harness_1.run_turn("s_prefix", "Add a todo for prefix cache")
+    await harness_1.run_turn("s_prefix", "Any open todos?")
+    await harness_1.run_turn("s_prefix", "Just checking in")
+
+    # Simulate restart for Turn 5: should re-inject open todo snapshot on resume, while preserving prior wire prefix.
+    adapter_2 = FakeAdapter(steps=[AssistantDone(text="Resumed cleanly.", finish_reason="stop")])
+    harness_2 = AgentHarness(tmp_path, adapter_2, config=cfg, system_prompt="Different Sys Ignored")
+    await harness_2.run_turn("s_prefix", "After restart")
+
+    all_requests = [*adapter_1.requests, *adapter_2.requests]
+    wire_sequences = [oa.build_messages(req) for req in all_requests]
+
+    # Every request has the exact same frozen system_prompt and strictly extends the previous wire prefix.
+    for req in all_requests:
+        assert req.system_prompt == "Static Sys"
+    for prev_wire, next_wire in zip(wire_sequences, wire_sequences[1:]):
+        assert next_wire[: len(prev_wire)] == prev_wire
+
+    # Turn 1 had no reminders (no empty <system-reminder> shell); Turn 3 received [Todos];
+    # Turn 4 did NOT repeat [Todos]; Turn 5 (resume) re-injected [Todos].
+    turn1_user_wire = wire_sequences[0][-1]["content"]
+    turn3_user_wire = wire_sequences[4][-1]["content"]
+    turn4_user_wire = wire_sequences[5][-1]["content"]
+    turn5_user_wire = wire_sequences[6][-1]["content"]
+    assert turn1_user_wire == "Compute 21 * 2"
+    assert "<system-reminder>" in turn3_user_wire
+    assert "[Todos]" in turn3_user_wire
+    assert "todo_1: Verify prefix cache" in turn3_user_wire
+    assert "[Todos]" not in turn4_user_wire
+    assert "<system-reminder>" in turn5_user_wire
+    assert "[Todos]" in turn5_user_wire
+    assert "todo_1: Verify prefix cache" in turn5_user_wire
+
+    # UI get_chat_history() exposes pure UserMessage.content without <system-reminder>.
+    chat = harness_2.get_chat_history("s_prefix")
+    user_entries = [e.message for e in chat if isinstance(e, MessageEntry) and isinstance(e.message, UserMessage)]
+    assert [m.content for m in user_entries] == [
+        "Compute 21 * 2",
+        "Add a todo for prefix cache",
+        "Any open todos?",
+        "Just checking in",
+        "After restart",
+    ]
+    assert all("<system-reminder>" not in m.content for m in user_entries)
+
+
+async def test_compaction_entry_with_empty_first_kept_id_anchors_next_turn_without_disk_mutation(
+    tmp_path: Path,
+) -> None:
+    store = SessionStore(tmp_path)
+    store.create_session(session_id="s_anchor", system_prompt="Anchor Sys")
+    store.append_entries(
+        "s_anchor",
+        [
+            MessageEntry(message=UserMessage(content="Old U1")),
+            MessageEntry(message=AssistantMessage(content="Old A1")),
+            CompactionEntry(
+                summary="User asked Old U1 and got Old A1.",
+                first_kept_entry_id="",
+                compacted_count=2,
+            ),
+        ],
+    )
+    cfg = load_config(openai_api_key="sk-test")
+    oa = OpenAIAdapter(settings=cfg)
+    adapter = FakeAdapter(
+        steps=[
+            AssistantDone(text="Answering U2.", finish_reason="stop"),
+            AssistantDone(text="Answering U3.", finish_reason="stop"),
+        ]
+    )
+    harness = AgentHarness(tmp_path, adapter, config=cfg, system_prompt="Ignored")
+    res2, _ = await harness.run_turn("s_anchor", "New U2")
+    assert res2.status == "completed"
+    res3, _ = await harness.run_turn("s_anchor", "New U3")
+    assert res3.status == "completed"
+
+    wire_u2 = oa.build_messages(adapter.requests[0])
+    wire_u3 = oa.build_messages(adapter.requests[1])
+    assert "<compaction_summary>" in wire_u2[1]["content"]
+    assert "Old U1" in wire_u2[1]["content"]
+    assert "New U2" in wire_u2[1]["content"]
+    # Turn 3 replay of U2 matches Turn 2's U2 byte-for-byte!
+    assert wire_u3[: len(wire_u2)] == wire_u2
+
+    # Disk MessageEntry for U2 stays pure!
+    chat = harness.get_chat_history("s_anchor", include_compaction=False)
+    user_contents = [
+        e.message.content
+        for e in chat
+        if isinstance(e, MessageEntry) and isinstance(e.message, UserMessage)
+    ]
+    assert user_contents == ["Old U1", "New U2", "New U3"]
+
+
+async def test_post_compaction_reinjects_open_todos_without_spamming_next_turn(
+    tmp_path: Path,
+) -> None:
+    store = SessionStore(tmp_path)
+    store.create_session(session_id="s_post_comp", system_prompt="Sys")
+    todos_file = store.session_path("s_post_comp").parent / "todos.json"
+    todos_file.write_text(
+        '{"next_seq": 2, "items": [{"id": "todo_1", "title": "Ship Slice 10", "status": "open"}]}\n',
+        encoding="utf-8",
+    )
+
+    adapter = FakeAdapter(
+        steps=[
+            AssistantDone(text="Noted.", finish_reason="stop"),
+            AssistantDone(text="Still noted.", finish_reason="stop"),
+            AssistantDone(text="Post compaction noted.", finish_reason="stop"),
+            AssistantDone(text="Steady state.", finish_reason="stop"),
+        ]
+    )
+    harness = AgentHarness(
+        tmp_path,
+        adapter,
+        memory_manager=LightweightMemoryManager(top_k=0),
+        system_prompt="Sys",
+    )
+
+    # Turn 1 (first seen with todos) injects open todos; Turn 2 (unchanged) does not repeat.
+    await harness.run_turn("s_post_comp", "U1")
+    await harness.run_turn("s_post_comp", "U2")
+    assert any("[Todos]" in r for r in adapter.requests[0].messages[-1].reminders)  # type: ignore[union-attr]
+    assert adapter.requests[1].messages[-1].reminders == []  # type: ignore[union-attr]
+
+    # Simulate a CompactionEntry persisted right after Turn 2: Turn 3 (post-compaction) re-injects open todos,
+    # while Turn 4 does not spam again.
+    entries = store.load_entries("s_post_comp")
+    first_kept = next(e.entry_id for e in entries if isinstance(e, MessageEntry) and e.message.content == "U2")
+    store.append_entry(
+        "s_post_comp",
+        CompactionEntry(summary="U1 compacted", first_kept_entry_id=first_kept, compacted_count=2),
+    )
+
+    await harness.run_turn("s_post_comp", "U3")
+    await harness.run_turn("s_post_comp", "U4")
+
+    u3 = adapter.requests[2].messages[-1]
+    u4 = adapter.requests[3].messages[-1]
+    assert isinstance(u3, UserMessage) and isinstance(u4, UserMessage)
+    assert any("[Todos]" in r and "todo_1: Ship Slice 10" in r for r in u3.reminders)
+    assert u4.reminders == []

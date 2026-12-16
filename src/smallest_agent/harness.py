@@ -18,7 +18,13 @@ from smallest_agent.runtime.loop import (
     run_loop,
 )
 from smallest_agent.runtime.tracer import Tracer, TraceRecord
-from smallest_agent.session.context import WindowContextBuilder
+from smallest_agent.session.context import (
+    WindowContextBuilder,
+    build_turn_reminders,
+    detect_previous_turn_abnormality,
+    is_post_compaction_boundary,
+    previous_turn_mutated_todos,
+)
 from smallest_agent.session.memory import LightweightMemoryManager
 from smallest_agent.session.store import SessionStore
 from smallest_agent.tools import ToolRegistry, build_default_registry
@@ -153,6 +159,9 @@ class TurnStream:
         permission_policy: ToolPermissionPolicy | None,
         approval_gate: ToolApprovalGate | None,
         session_title: str = "",
+        context_window_tokens: int | None = None,
+        seen_sessions: set[str] | None = None,
+        last_todos_by_session: dict[str, list[dict[str, Any]]] | None = None,
     ) -> None:
         self.turn_id = turn_id
         self.session_id = session_id
@@ -174,6 +183,11 @@ class TurnStream:
         self._permission_policy = permission_policy
         self._approval_gate = approval_gate
         self._session_title = session_title
+        self._context_window_tokens = context_window_tokens
+        self._seen_sessions = seen_sessions if seen_sessions is not None else set()
+        self._last_todos_by_session = (
+            last_todos_by_session if last_todos_by_session is not None else {}
+        )
 
         self._cancel_token = CancelToken()
         self._result: TurnResult | None = None
@@ -207,9 +221,42 @@ class TurnStream:
     async def __aexit__(self, *_exc: object) -> None:
         await self.aclose()
 
+    def _resolve_previous_turn_status(
+        self,
+        entries: Sequence[SessionEntry],
+    ) -> tuple[str | None, str | None]:
+        if not any(isinstance(e, MessageEntry) for e in entries):
+            return None, None
+        traces = self._tracer.read_traces(self.session_id)
+        turn_starts = [r for r in traces if isinstance(r.event, TurnStartEvent)]
+        turn_ends = [r for r in traces if isinstance(r.event, TurnEndEvent)]
+        if turn_starts and (not turn_ends or turn_starts[-1].turn_id != turn_ends[-1].turn_id):
+            return "error", "previous turn did not finish cleanly"
+        if turn_ends:
+            last_end = turn_ends[-1].event
+            assert isinstance(last_end, TurnEndEvent)
+            status = last_end.result.status
+            if status in ("interrupted", "max_steps", "error"):
+                err = last_end.error or last_end.result.error
+                if err is not None:
+                    detail = f"{err.code}: {err.message}" if err.code else err.message
+                    return status, detail
+                return status, None
+            return None, None
+        return detect_previous_turn_abnormality(entries), None
+
     async def _drive(self) -> AsyncIterator[AgentEvent]:
         async with self._lock_provider():
-            self._store.ensure_session(self.session_id, title=self._session_title)
+            header = self._store.ensure_session(
+                self.session_id,
+                title=self._session_title,
+                system_prompt=self._base_system_prompt,
+                context_window_tokens=self._context_window_tokens,
+            )
+            effective_base_prompt = (
+                header.system_prompt if header.system_prompt != "" else self._base_system_prompt
+            )
+            entries_before = self._store.load_entries(self.session_id)
 
             recalled: list[MemoryEntry] = []
             if self._memory_manager is not None:
@@ -222,14 +269,44 @@ class TurnStream:
             snapshot = self._context_builder.build(
                 self.session_id,
                 self._user_input,
-                base_system_prompt=self._base_system_prompt,
+                base_system_prompt=effective_base_prompt,
                 store=self._store,
                 recalled_memories=recalled,
             )
             if snapshot.pending_entries:
                 self._store.append_entries(self.session_id, snapshot.pending_entries)
 
-            user_message = UserMessage(content=self._user_input)
+            todos = self._store.load_todos_snapshot(self.session_id)
+            has_prior_messages = any(isinstance(e, MessageEntry) for e in entries_before)
+            is_resume = (self.session_id not in self._seen_sessions) and has_prior_messages
+            prev_todos = self._last_todos_by_session.get(self.session_id)
+            todos_changed = (
+                previous_turn_mutated_todos(entries_before)
+                or (prev_todos is not None and todos != prev_todos)
+                or (prev_todos is None and not is_resume and bool(todos))
+            )
+            post_compaction = is_post_compaction_boundary(
+                entries_before, snapshot.pending_entries
+            )
+            prev_status, prev_error = self._resolve_previous_turn_status(entries_before)
+            reminders = build_turn_reminders(
+                recalled_memories=recalled,
+                todos=todos,
+                todos_changed=todos_changed,
+                is_resume=is_resume,
+                post_compaction=post_compaction,
+                previous_turn_status=prev_status,
+                previous_turn_error=prev_error,
+            )
+            if not isinstance(self._context_builder, WindowContextBuilder):
+                for item in snapshot.user_reminders:
+                    if item not in reminders:
+                        reminders.append(item)
+
+            self._seen_sessions.add(self.session_id)
+            self._last_todos_by_session[self.session_id] = todos
+
+            user_message = UserMessage(content=self._user_input, reminders=reminders)
             turn_start = TurnStartEvent(
                 turn_id=self.turn_id,
                 step=0,
@@ -246,6 +323,8 @@ class TurnStream:
                 system_prompt=snapshot.system_prompt,
                 history=list(snapshot.history),
                 user_input=self._user_input,
+                user_reminders=reminders,
+                user_compaction_block=snapshot.compaction_block,
                 tool_context=ToolContext(session_id=self.session_id, cwd=self._cwd),
                 max_steps=self._max_steps,
                 model=self._model,
@@ -342,6 +421,8 @@ class AgentHarness:
         self._locks_by_loop: WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, asyncio.Lock]] = (
             WeakKeyDictionary()
         )
+        self._seen_sessions: set[str] = set()
+        self._last_todos_by_session: dict[str, list[dict[str, Any]]] = {}
 
     def _get_session_lock(self, session_id: str) -> asyncio.Lock:
         loop = asyncio.get_running_loop()
@@ -374,7 +455,12 @@ class AgentHarness:
 
     def create_session(self, title: str = "", session_id: str | None = None) -> SessionHeaderEntry:
         """Create a new persisted session."""
-        return self.store.create_session(title=title, session_id=session_id)
+        return self.store.create_session(
+            title=title,
+            session_id=session_id,
+            system_prompt=self.system_prompt,
+            context_window_tokens=getattr(self.config, "context_window_tokens", None),
+        )
 
     def list_sessions(self) -> list[SessionHeaderEntry]:
         """List all persisted sessions in `cwd`."""
@@ -445,6 +531,9 @@ class AgentHarness:
                 approval_gate if approval_gate is not None else self.default_approval_gate
             ),
             session_title=session_title,
+            context_window_tokens=getattr(self.config, "context_window_tokens", None),
+            seen_sessions=self._seen_sessions,
+            last_todos_by_session=self._last_todos_by_session,
         )
 
     async def run_turn(

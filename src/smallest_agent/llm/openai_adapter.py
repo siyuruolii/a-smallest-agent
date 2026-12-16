@@ -245,7 +245,7 @@ class OpenAIAdapter:
 
         for msg in req.messages:
             if isinstance(msg, UserMessage):
-                wire.append({"role": "user", "content": msg.content})
+                wire.append({"role": "user", "content": msg.to_llm_content()})
             elif isinstance(msg, AssistantMessage):
                 entry: dict[str, Any] = {
                     "role": "assistant",

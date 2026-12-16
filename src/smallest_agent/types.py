@@ -86,9 +86,15 @@ class ToolResult(BaseModel, frozen=True):
         if self.ok:
             if max_chars is not None and len(self.output) > max_chars:
                 omitted = len(self.output) - max_chars
+                next_cursor = self.metadata.get("next_cursor")
+                if next_cursor is not None and str(next_cursor) != "":
+                    return (
+                        f"{self.output[:max_chars]}\n"
+                        f"... [TRUNCATED: omitted {omitted} chars; continue with cursor={next_cursor!r}]"
+                    )
                 return (
                     f"{self.output[:max_chars]}\n"
-                    f"... [truncated {omitted} chars; request narrower range if needed]"
+                    f"... [TRUNCATED: omitted {omitted} chars; narrow query parameters if needed]"
                 )
             return self.output
         payload: dict[str, Any] = {
@@ -103,7 +109,20 @@ class ToolResult(BaseModel, frozen=True):
 class UserMessage(BaseModel, frozen=True):
     role: Literal["user"] = "user"
     content: str
+    reminders: list[str] = Field(default_factory=list)
     timestamp: datetime = Field(default_factory=utc_now)
+
+    def to_llm_content(self, compaction_block: str = "") -> str:
+        """Assemble deterministic wire user content with optional compaction block and reminders."""
+        parts: list[str] = []
+        if compaction_block.strip():
+            parts.append(compaction_block.strip())
+        parts.append(self.content)
+        clean_reminders = [r for r in self.reminders if r.strip()]
+        if clean_reminders:
+            reminder_body = "\n".join(f"- {r}" for r in clean_reminders)
+            parts.append(f"<system-reminder>\n{reminder_body}\n</system-reminder>")
+        return "\n\n".join(parts)
 
 
 class AssistantMessage(BaseModel, frozen=True):
@@ -285,6 +304,8 @@ class AgentContext(BaseModel, frozen=True):
     system_prompt: str = ""
     history: list[Message] = Field(default_factory=list)
     user_input: str
+    user_reminders: list[str] = Field(default_factory=list)
+    user_compaction_block: str = ""
     tool_context: ToolContext
     max_steps: int = Field(default=8, ge=1)
     model: str | None = None
@@ -448,6 +469,8 @@ class SessionHeaderEntry(_BaseSessionEntry):
     type: Literal["session_header"] = "session_header"
     session_id: str
     title: str = ""
+    system_prompt: str = ""
+    context_window_tokens: int | None = None
     created_at: datetime = Field(default_factory=utc_now)
 
 
@@ -482,3 +505,5 @@ class ContextSnapshot(BaseModel, frozen=True):
     history: list[Message] = Field(default_factory=list)
     recalled_memories: list[str] = Field(default_factory=list)
     pending_entries: list[SessionEntry] = Field(default_factory=list)
+    user_reminders: list[str] = Field(default_factory=list)
+    compaction_block: str = ""

@@ -1,9 +1,9 @@
-"""Windowed context reconstruction, tool-result pruning, compaction, and fixed-slot assembly."""
+"""Windowed context reconstruction, prefix-cache-invariant compaction, and reminder assembly."""
 
 from __future__ import annotations
 
 import json
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -16,6 +16,8 @@ from smallest_agent.types import (
     MemoryEntry,
     Message,
     MessageEntry,
+    SessionEntry,
+    SessionHeaderEntry,
     ToolMessage,
     UserMessage,
     validate_protocol_sequence,
@@ -93,28 +95,12 @@ def _format_metadata_anchors(metadata: dict[str, Any]) -> str:
     return ", ".join(f"{k}={_format_anchor_value(v)}" for k, v in ordered)
 
 
-def _prune_tool_message(msg: ToolMessage, max_chars: int) -> ToolMessage:
-    if not msg.ok or len(msg.output) <= max_chars:
-        return msg
-
-    anchors = _format_metadata_anchors(msg.metadata)
-    status_part = "ok=True" if msg.ok else f"ok=False, error={msg.error or 'failed'}"
-    header = f"[pruned tool={msg.tool_name}, call_id={msg.tool_call_id}, {status_part}, orig_chars={len(msg.output)}"
-    if anchors:
-        header += f" | anchors: {anchors}"
-
-    preview_budget = max_chars - len(header) - len(" | preview: ]")
-    if preview_budget >= 20:
-        preview = _truncate_text(msg.output, preview_budget)
-        summary = f"{header} | preview: {preview}]"
-    else:
-        summary = f"{header}]"
-    return msg.model_copy(update={"output": summary, "pruned": True})
+_TODO_MUTATING_TOOLS = frozenset({"todo_add", "todo_complete", "todo_delete"})
 
 
 def _message_char_cost(msg: Message) -> int:
     if isinstance(msg, UserMessage):
-        return len(msg.content)
+        return len(msg.to_llm_content())
     if isinstance(msg, AssistantMessage):
         tc_chars = sum(len(tc.name) + len(tc.raw_arguments) for tc in msg.tool_calls)
         return len(msg.content) + tc_chars
@@ -149,27 +135,6 @@ def _group_atomic_turns(entries: Sequence[MessageEntry]) -> list[_AtomicTurn]:
             turns.append(_AtomicTurn(raw_entries=[entry], messages=[msg]))
             idx += 1
     return turns
-
-
-def _apply_tool_pruning(
-    turns: Sequence[_AtomicTurn],
-    *,
-    keep_recent_full_tool_turns: int,
-    pruned_tool_output_chars: int,
-) -> list[_AtomicTurn]:
-    total = len(turns)
-    prune_before = total if keep_recent_full_tool_turns == 0 else max(0, total - keep_recent_full_tool_turns)
-    result: list[_AtomicTurn] = []
-    for idx, turn in enumerate(turns):
-        if idx >= prune_before:
-            result.append(_AtomicTurn(raw_entries=turn.raw_entries, messages=list(turn.messages)))
-            continue
-        pruned_msgs: list[Message] = [
-            _prune_tool_message(msg, pruned_tool_output_chars) if isinstance(msg, ToolMessage) else msg
-            for msg in turn.messages
-        ]
-        result.append(_AtomicTurn(raw_entries=turn.raw_entries, messages=pruned_msgs))
-    return result
 
 
 def _summarize_turn(turn: _AtomicTurn) -> str:
@@ -235,33 +200,153 @@ def _build_compaction_summary(
     return trimmed[:max_chars]
 
 
-def _assemble_system_prompt(
-    base_system_prompt: str,
-    recalled_memories: Sequence[MemoryEntry],
-    summary: str,
-) -> str:
-    if not recalled_memories and not summary.strip():
-        return base_system_prompt
+def _format_compaction_block(summary: str) -> str:
+    cleaned = summary.strip()
+    if not cleaned:
+        return ""
+    return f"<compaction_summary>\n{cleaned}\n</compaction_summary>"
 
-    sections: list[str] = []
-    if base_system_prompt:
-        sections.append(base_system_prompt.rstrip())
-    if recalled_memories:
-        mem_lines = [
-            f"- [{mem.source} | {mem.timestamp.isoformat()}] {mem.content}"
-            for mem in recalled_memories
-        ]
-        sections.append("## Memory\n" + "\n".join(mem_lines))
-    if summary.strip():
-        sections.append("## Conversation Summary\n" + summary.strip())
-    return "\n\n".join(sections)
+
+def _merge_compaction_onto_first_user(
+    history: list[Message],
+    compaction_block: str,
+) -> tuple[list[Message], str]:
+    """Merge `compaction_block` onto the first kept `UserMessage` in memory only."""
+    if not compaction_block:
+        return history, ""
+    for idx, msg in enumerate(history):
+        if isinstance(msg, UserMessage):
+            updated = list(history)
+            updated[idx] = msg.model_copy(
+                update={"content": f"{compaction_block}\n\n{msg.content}"}
+            )
+            return updated, ""
+    return history, compaction_block
+
+
+def format_memory_reminders(recalled_memories: Sequence[MemoryEntry]) -> list[str]:
+    """Format recalled `MemoryEntry` items for `<system-reminder>` injection."""
+    return [
+        f"[Memory] [{mem.source} | {mem.timestamp.isoformat()}] {mem.content}"
+        for mem in recalled_memories
+    ]
+
+
+def format_todo_reminder(
+    todos: Sequence[Mapping[str, Any]],
+    *,
+    todos_changed: bool,
+) -> str | None:
+    """Format an open or recently-changed todo snapshot reminder line."""
+    open_todos = [t for t in todos if t.get("status") == "open"]
+    done_count = sum(1 for t in todos if t.get("status") == "done")
+    if open_todos:
+        items_str = "; ".join(
+            f"{t.get('id', '?')}: {t.get('title', '')}" for t in open_todos
+        )
+        return f"[Todos] {len(open_todos)} open ({done_count} done): {items_str}"
+    if todos_changed:
+        if todos:
+            return f"[Todos] All {done_count} todo(s) completed (0 open)."
+        return "[Todos] Todo list is now empty (0 open)."
+    return None
+
+
+def previous_turn_mutated_todos(entries: Sequence[SessionEntry]) -> bool:
+    """Return True if the latest persisted atomic turn ran a mutating `todo_*` tool."""
+    msg_entries = [e for e in entries if isinstance(e, MessageEntry)]
+    if not msg_entries:
+        return False
+    turns = _group_atomic_turns(msg_entries)
+    if not turns:
+        return False
+    return any(
+        isinstance(msg, ToolMessage) and msg.ok and msg.tool_name in _TODO_MUTATING_TOOLS
+        for msg in turns[-1].messages
+    )
+
+
+def is_post_compaction_boundary(
+    entries: Sequence[SessionEntry],
+    pending_entries: Sequence[SessionEntry] = (),
+) -> bool:
+    """Return True when a `CompactionEntry` sits directly after the previous turn."""
+    if any(isinstance(e, CompactionEntry) for e in pending_entries):
+        return True
+    last_compaction_idx = -1
+    last_message_idx = -1
+    for idx, entry in enumerate(entries):
+        if isinstance(entry, CompactionEntry):
+            last_compaction_idx = idx
+        elif isinstance(entry, MessageEntry):
+            last_message_idx = idx
+    return last_compaction_idx > last_message_idx >= 0 or (
+        last_compaction_idx >= 0 and last_message_idx == -1
+    )
+
+
+def detect_previous_turn_abnormality(entries: Sequence[SessionEntry]) -> str | None:
+    """Infer whether the previous persisted turn ended abnormally without `traces.jsonl`."""
+    msg_entries = [e for e in entries if isinstance(e, MessageEntry)]
+    if not msg_entries:
+        return None
+    turns = _group_atomic_turns(msg_entries)
+    if not turns:
+        return None
+    last_msgs = turns[-1].messages
+    if any(
+        (isinstance(m, AssistantMessage) and m.interrupted)
+        or (isinstance(m, ToolMessage) and m.interrupted)
+        for m in last_msgs
+    ):
+        return "interrupted"
+    last_msg = last_msgs[-1]
+    if isinstance(last_msg, AssistantMessage) and not last_msg.tool_calls:
+        return None
+    return "incomplete"
+
+
+def build_turn_reminders(
+    *,
+    recalled_memories: Sequence[MemoryEntry] = (),
+    todos: Sequence[Mapping[str, Any]] = (),
+    todos_changed: bool = False,
+    is_resume: bool = False,
+    post_compaction: bool = False,
+    previous_turn_status: str | None = None,
+    previous_turn_error: str | None = None,
+) -> list[str]:
+    """Assemble deterministic `<system-reminder>` items for an incoming `UserMessage`."""
+    reminders = format_memory_reminders(recalled_memories)
+
+    open_todos = [t for t in todos if t.get("status") == "open"]
+    should_include_todos = todos_changed or ((is_resume or post_compaction) and bool(open_todos))
+    if should_include_todos:
+        todo_line = format_todo_reminder(todos, todos_changed=todos_changed)
+        if todo_line:
+            reminders.append(todo_line)
+
+    if previous_turn_status in ("interrupted", "max_steps", "error", "incomplete"):
+        if previous_turn_error:
+            reminders.append(
+                f"[Previous Turn] Previous turn ended abnormally "
+                f"(status={previous_turn_status}): {previous_turn_error}"
+            )
+        else:
+            reminders.append(
+                f"[Previous Turn] Previous turn ended abnormally "
+                f"(status={previous_turn_status})."
+            )
+    return reminders
 
 
 class WindowContextBuilder:
-    """Reconstructs protocol-valid windowed context with pruning, compaction, and memory slots."""
+    """Reconstructs protocol-valid windowed context with frozen prompt and append-only history."""
 
     def __init__(self, config: ContextConfig | None = None) -> None:
         self.config = config or ContextConfig()
+        self._seen_sessions: set[str] = set()
+        self._last_todos_by_session: dict[str, list[dict[str, Any]]] = {}
 
     def build(
         self,
@@ -275,6 +360,13 @@ class WindowContextBuilder:
         del user_input
         entries = store.load_entries(session_id)
 
+        header = next((e for e in entries if isinstance(e, SessionHeaderEntry)), None)
+        frozen_system_prompt = (
+            header.system_prompt
+            if header is not None and header.system_prompt != ""
+            else base_system_prompt
+        )
+
         latest_compaction_idx: int | None = None
         latest_compaction: CompactionEntry | None = None
         for idx, entry in enumerate(entries):
@@ -287,19 +379,22 @@ class WindowContextBuilder:
             prior_summary = ""
         else:
             prior_summary = latest_compaction.summary
-            start_idx = next(
-                (i for i, e in enumerate(entries) if e.entry_id == latest_compaction.first_kept_entry_id),
-                None,
+            start_idx = (
+                next(
+                    (
+                        i
+                        for i, e in enumerate(entries)
+                        if e.entry_id == latest_compaction.first_kept_entry_id
+                    ),
+                    None,
+                )
+                if latest_compaction.first_kept_entry_id
+                else None
             )
             slice_from = start_idx if start_idx is not None else (latest_compaction_idx or 0) + 1
             active_entries = [e for e in entries[slice_from:] if isinstance(e, MessageEntry)]
 
-        raw_turns = _group_atomic_turns(active_entries)
-        turns = _apply_tool_pruning(
-            raw_turns,
-            keep_recent_full_tool_turns=self.config.keep_recent_full_tool_turns,
-            pruned_tool_output_chars=self.config.pruned_tool_output_chars,
-        )
+        turns = _group_atomic_turns(active_entries)
 
         compacted_turns: list[_AtomicTurn] = []
         kept_turns = list(turns)
@@ -325,16 +420,39 @@ class WindowContextBuilder:
             )
 
         history: list[Message] = [msg for turn in kept_turns for msg in turn.messages]
+        compaction_block = _format_compaction_block(active_summary)
+        history, remaining_compaction_block = _merge_compaction_onto_first_user(
+            history, compaction_block
+        )
         validate_protocol_sequence(history)
 
-        system_prompt = _assemble_system_prompt(
-            base_system_prompt,
-            recalled_memories,
-            active_summary,
+        todos = store.load_todos_snapshot(session_id)
+        has_prior_messages = any(isinstance(e, MessageEntry) for e in entries)
+        is_resume = (session_id not in self._seen_sessions) and has_prior_messages
+        prev_todos = self._last_todos_by_session.get(session_id)
+        todos_changed = (
+            previous_turn_mutated_todos(entries)
+            or (prev_todos is not None and todos != prev_todos)
+            or (prev_todos is None and not is_resume and bool(todos))
         )
+        post_compaction = is_post_compaction_boundary(entries, pending_entries)
+        prev_status = detect_previous_turn_abnormality(entries)
+        reminders = build_turn_reminders(
+            recalled_memories=recalled_memories,
+            todos=todos,
+            todos_changed=todos_changed,
+            is_resume=is_resume,
+            post_compaction=post_compaction,
+            previous_turn_status=prev_status,
+        )
+        self._seen_sessions.add(session_id)
+        self._last_todos_by_session[session_id] = todos
+
         return ContextSnapshot(
-            system_prompt=system_prompt,
+            system_prompt=frozen_system_prompt,
             history=history,
             recalled_memories=[mem.content for mem in recalled_memories],
             pending_entries=list(pending_entries),
+            user_reminders=reminders,
+            compaction_block=remaining_compaction_block,
         )
