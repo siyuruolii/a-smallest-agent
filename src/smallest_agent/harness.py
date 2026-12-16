@@ -45,6 +45,7 @@ from smallest_agent.types import (
     MemoryEntry,
     Message,
     MessageEntry,
+    ProtocolValidationError,
     SessionEntry,
     SessionHeaderEntry,
     SessionStateSummary,
@@ -209,6 +210,26 @@ def _persist_closed_step(
 
     if outcome == "completed" or assistant_msg.content != "":
         store.append_entry(session_id, MessageEntry(message=assistant_msg))
+
+
+def _error_info_from_turn_exception(exc: Exception) -> ErrorInfo:
+    if isinstance(exc, ProtocolValidationError):
+        return ErrorInfo(
+            code="PROTOCOL_ERROR",
+            message=str(exc) or "Session message protocol validation failed.",
+            retryable=False,
+        )
+    if isinstance(exc, (OSError, UnicodeDecodeError)):
+        return ErrorInfo(
+            code="STORAGE_ERROR",
+            message=str(exc) or "Session storage I/O error.",
+            retryable=False,
+        )
+    return ErrorInfo(
+        code="INTERNAL_ERROR",
+        message=str(exc) or type(exc).__name__,
+        retryable=False,
+    )
 
 
 def _build_overflow_failure_turn_end(
@@ -393,394 +414,455 @@ class TurnStream:
 
     async def _drive(self) -> AsyncIterator[AgentEvent]:
         async with self._lock_provider():
-            header = self._store.ensure_session(
-                self.session_id,
-                title=self._session_title,
-                system_prompt=self._base_system_prompt,
-                context_window_tokens=self._context_window_tokens,
-            )
-            effective_base_prompt = (
-                header.system_prompt if header.system_prompt != "" else self._base_system_prompt
-            )
-            entries_before = self._store.load_entries(self.session_id)
-            traces_before = self._tracer.read_traces(self.session_id)
-            tool_definitions = self._registry.definitions()
-
-            recalled: list[MemoryEntry] = []
-            if self._memory_manager is not None:
-                recalled = self._memory_manager.recall(
-                    self.session_id,
-                    self._user_input,
-                    store=self._store,
-                )
-
-            prev_status, prev_error = self._resolve_previous_turn_status(
-                entries_before, traces=traces_before
-            )
-
-            if isinstance(self._context_builder, WindowContextBuilder):
-                turn_start_usage, turn_start_subseq = _resolve_calibrated_usage(
-                    entries_before, traces_before
-                )
-                snapshot = self._context_builder.build(
-                    self.session_id,
-                    self._user_input,
-                    base_system_prompt=effective_base_prompt,
-                    store=self._store,
-                    recalled_memories=recalled,
-                    tools=tool_definitions,
-                    latest_usage=turn_start_usage,
-                    subsequent_messages=turn_start_subseq,
-                    previous_turn_status=prev_status,
-                    previous_turn_error=prev_error,
-                )
-                reminders = list(snapshot.user_reminders)
-            else:
-                snapshot = self._context_builder.build(
-                    self.session_id,
-                    self._user_input,
-                    base_system_prompt=effective_base_prompt,
-                    store=self._store,
-                    recalled_memories=recalled,
-                )
-                latest_compaction = next(
-                    (e for e in reversed(entries_before) if isinstance(e, CompactionEntry)),
-                    None,
-                )
-                todos = self._store.load_todos_snapshot(self.session_id)
-                has_prior_messages = any(isinstance(e, MessageEntry) for e in entries_before)
-                is_resume = (self.session_id not in self._seen_sessions) and has_prior_messages
-                prev_todos = self._last_todos_by_session.get(self.session_id)
-                todos_changed = (
-                    previous_turn_mutated_todos(entries_before)
-                    or (prev_todos is not None and todos != prev_todos)
-                    or (prev_todos is None and not is_resume and bool(todos))
-                )
-                post_compaction = is_post_compaction_boundary(
-                    entries_before, snapshot.pending_entries
-                )
-                reminders = build_turn_reminders(
-                    recalled_memories=recalled,
-                    todos=todos,
-                    todos_changed=todos_changed,
-                    is_resume=is_resume,
-                    post_compaction=post_compaction,
-                    previous_turn_status=prev_status,
-                    previous_turn_error=prev_error,
-                    sliding_window_compaction=latest_compaction,
-                )
-                for item in snapshot.user_reminders:
-                    if item not in reminders:
-                        reminders.append(item)
-                self._seen_sessions.add(self.session_id)
-                self._last_todos_by_session[self.session_id] = todos
-
-            if snapshot.pending_entries:
-                self._store.append_entries(self.session_id, snapshot.pending_entries)
-
-            user_message = UserMessage(content=self._user_input, reminders=reminders)
-            user_entry = MessageEntry(message=user_message)
-            turn_start = TurnStartEvent(
-                turn_id=self.turn_id,
-                step=0,
-                session_id=self.session_id,
-                user_message=user_message,
-                recalled_memories=list(snapshot.recalled_memories),
-            )
-            self._store.append_entry(self.session_id, user_entry)
-            self._tracer.record(self.session_id, turn_start)
-            yield turn_start
-
-            current_ctx = AgentContext(
-                turn_id=self.turn_id,
-                system_prompt=snapshot.system_prompt,
-                history=list(snapshot.history),
-                user_input=self._user_input,
-                user_reminders=reminders,
-                user_compaction_block=snapshot.compaction_block,
-                tool_context=ToolContext(session_id=self.session_id, cwd=self._cwd),
-                max_steps=self._max_steps,
-                model=self._model,
-                temperature=self._temperature,
-                request_timeout_s=self._request_timeout_s,
-                tool_timeout_s=self._tool_timeout_s,
-            )
-
-            forced_compaction_attempted = False
-            append_user_input = True
-            step_offset = 0
             prior_completed_steps = 0
-            prior_new_messages: list[Message] = [user_message]
+            prior_new_messages: list[Message] = []
             prior_usage = TokenUsage()
-            last_closed_usage: TokenUsage | None = None
-            msgs_after_closed_usage: list[Message] = []
-
-            while True:
-                loop_iter = run_loop(
-                    current_ctx,
-                    self._adapter,
-                    self._registry,
-                    cancel=self._cancel_token,
-                    permission_policy=self._permission_policy,
-                    approval_gate=self._approval_gate,
-                    emit_turn_start=False,
-                    append_user_input=append_user_input,
-                    step_offset=step_offset,
+            attempt_completed_steps = 0
+            attempt_new_messages: list[Message] = []
+            attempt_usage = TokenUsage()
+            active_step: int | None = None
+            turn_end_emitted = False
+            try:
+                header = self._store.ensure_session(
+                    self.session_id,
+                    title=self._session_title,
+                    system_prompt=self._base_system_prompt,
+                    context_window_tokens=self._context_window_tokens,
                 )
-                step_assistant_msg: AssistantMessage | None = None
-                step_tool_msgs: list[ToolMessage] = []
-                step_assistant_usage: TokenUsage | None = None
-                attempt_completed_steps = 0
-                attempt_new_messages: list[Message] = []
-                attempt_usage = TokenUsage()
-                retry_after_compaction = False
-                try:
-                    async for event in loop_iter:
-                        if isinstance(event, TurnEndEvent):
-                            err = event.error or event.result.error
-                            is_overflow = (
-                                event.result.status == "error"
-                                and err is not None
-                                and err.code == "CONTEXT_LENGTH_EXCEEDED"
-                            )
-                            if is_overflow and not self._cancel_token.is_cancelled:
-                                if (
-                                    not forced_compaction_attempted
-                                    and isinstance(self._context_builder, WindowContextBuilder)
-                                ):
-                                    forced_compaction_attempted = True
-                                    if last_closed_usage is not None:
-                                        cp_usage = last_closed_usage
-                                        cp_subseq = msgs_after_closed_usage
-                                    else:
-                                        cp_usage, cp_subseq = _resolve_calibrated_usage(
-                                            self._store.load_entries(self.session_id),
-                                            self._tracer.read_traces(self.session_id),
-                                        )
-                                    runner = self._get_compaction_runner()
-                                    outcome = await self._context_builder.force_compact_on_overflow(
-                                        self.session_id,
-                                        base_system_prompt=effective_base_prompt,
-                                        store=self._store,
-                                        runner=runner,
-                                        current_turn_user_entry_id=user_entry.entry_id,
-                                        tools=tool_definitions,
-                                        latest_usage=cp_usage,
-                                        subsequent_messages=cp_subseq,
-                                        model=self._model,
-                                        turn_id=self.turn_id,
-                                        step=event.step,
-                                    )
+                effective_base_prompt = (
+                    header.system_prompt if header.system_prompt != "" else self._base_system_prompt
+                )
+                entries_before = self._store.load_entries(self.session_id)
+                traces_before = self._tracer.read_traces(self.session_id)
+                tool_definitions = self._registry.definitions()
+
+                recalled: list[MemoryEntry] = []
+                if self._memory_manager is not None:
+                    try:
+                        recalled = self._memory_manager.recall(
+                            self.session_id,
+                            self._user_input,
+                            store=self._store,
+                        )
+                    except Exception:
+                        recalled = []
+
+                prev_status, prev_error = self._resolve_previous_turn_status(
+                    entries_before, traces=traces_before
+                )
+
+                if isinstance(self._context_builder, WindowContextBuilder):
+                    turn_start_usage, turn_start_subseq = _resolve_calibrated_usage(
+                        entries_before, traces_before
+                    )
+                    snapshot = self._context_builder.build(
+                        self.session_id,
+                        self._user_input,
+                        base_system_prompt=effective_base_prompt,
+                        store=self._store,
+                        recalled_memories=recalled,
+                        tools=tool_definitions,
+                        latest_usage=turn_start_usage,
+                        subsequent_messages=turn_start_subseq,
+                        previous_turn_status=prev_status,
+                        previous_turn_error=prev_error,
+                    )
+                    reminders = list(snapshot.user_reminders)
+                else:
+                    snapshot = self._context_builder.build(
+                        self.session_id,
+                        self._user_input,
+                        base_system_prompt=effective_base_prompt,
+                        store=self._store,
+                        recalled_memories=recalled,
+                    )
+                    latest_compaction = next(
+                        (e for e in reversed(entries_before) if isinstance(e, CompactionEntry)),
+                        None,
+                    )
+                    todos = self._store.load_todos_snapshot(self.session_id)
+                    has_prior_messages = any(isinstance(e, MessageEntry) for e in entries_before)
+                    is_resume = (self.session_id not in self._seen_sessions) and has_prior_messages
+                    prev_todos = self._last_todos_by_session.get(self.session_id)
+                    todos_changed = (
+                        previous_turn_mutated_todos(entries_before)
+                        or (prev_todos is not None and todos != prev_todos)
+                        or (prev_todos is None and not is_resume and bool(todos))
+                    )
+                    post_compaction = is_post_compaction_boundary(
+                        entries_before, snapshot.pending_entries
+                    )
+                    reminders = build_turn_reminders(
+                        recalled_memories=recalled,
+                        todos=todos,
+                        todos_changed=todos_changed,
+                        is_resume=is_resume,
+                        post_compaction=post_compaction,
+                        previous_turn_status=prev_status,
+                        previous_turn_error=prev_error,
+                        sliding_window_compaction=latest_compaction,
+                    )
+                    for item in snapshot.user_reminders:
+                        if item not in reminders:
+                            reminders.append(item)
+                    self._seen_sessions.add(self.session_id)
+                    self._last_todos_by_session[self.session_id] = todos
+
+                if snapshot.pending_entries:
+                    self._store.append_entries(self.session_id, snapshot.pending_entries)
+
+                user_message = UserMessage(content=self._user_input, reminders=reminders)
+                user_entry = MessageEntry(message=user_message)
+                turn_start = TurnStartEvent(
+                    turn_id=self.turn_id,
+                    step=0,
+                    session_id=self.session_id,
+                    user_message=user_message,
+                    recalled_memories=list(snapshot.recalled_memories),
+                )
+                self._store.append_entry(self.session_id, user_entry)
+                self._tracer.record(self.session_id, turn_start)
+                yield turn_start
+
+                current_ctx = AgentContext(
+                    turn_id=self.turn_id,
+                    system_prompt=snapshot.system_prompt,
+                    history=list(snapshot.history),
+                    user_input=self._user_input,
+                    user_reminders=reminders,
+                    user_compaction_block=snapshot.compaction_block,
+                    tool_context=ToolContext(session_id=self.session_id, cwd=self._cwd),
+                    max_steps=self._max_steps,
+                    model=self._model,
+                    temperature=self._temperature,
+                    request_timeout_s=self._request_timeout_s,
+                    tool_timeout_s=self._tool_timeout_s,
+                )
+
+                forced_compaction_attempted = False
+                append_user_input = True
+                step_offset = 0
+                prior_new_messages = [user_message]
+                last_closed_usage: TokenUsage | None = None
+                msgs_after_closed_usage: list[Message] = []
+
+                while True:
+                    loop_iter = run_loop(
+                        current_ctx,
+                        self._adapter,
+                        self._registry,
+                        cancel=self._cancel_token,
+                        permission_policy=self._permission_policy,
+                        approval_gate=self._approval_gate,
+                        emit_turn_start=False,
+                        append_user_input=append_user_input,
+                        step_offset=step_offset,
+                    )
+                    step_assistant_msg: AssistantMessage | None = None
+                    step_tool_msgs: list[ToolMessage] = []
+                    step_assistant_usage: TokenUsage | None = None
+                    attempt_completed_steps = 0
+                    attempt_new_messages: list[Message] = []
+                    attempt_usage = TokenUsage()
+                    retry_after_compaction = False
+                    try:
+                        async for event in loop_iter:
+                            if isinstance(event, TurnEndEvent):
+                                err = event.error or event.result.error
+                                is_overflow = (
+                                    event.result.status == "error"
+                                    and err is not None
+                                    and err.code == "CONTEXT_LENGTH_EXCEEDED"
+                                )
+                                if is_overflow and not self._cancel_token.is_cancelled:
                                     if (
-                                        outcome.compacted
-                                        and outcome.entry is not None
-                                        and outcome.event is not None
+                                        not forced_compaction_attempted
+                                        and isinstance(self._context_builder, WindowContextBuilder)
                                     ):
-                                        self._store.append_entry(self.session_id, outcome.entry)
-                                        compacted_ev = outcome.event.model_copy(
-                                            update={"turn_id": self.turn_id, "step": event.step}
-                                        )
-                                        self._tracer.record(self.session_id, compacted_ev)
-                                        yield compacted_ev
-
-                                        rebuilt_prompt, rebuilt_history = (
-                                            self._context_builder.rebuild_active_window(
-                                                self.session_id,
-                                                base_system_prompt=effective_base_prompt,
-                                                store=self._store,
+                                        forced_compaction_attempted = True
+                                        if last_closed_usage is not None:
+                                            cp_usage = last_closed_usage
+                                            cp_subseq = msgs_after_closed_usage
+                                        else:
+                                            cp_usage, cp_subseq = _resolve_calibrated_usage(
+                                                self._store.load_entries(self.session_id),
+                                                self._tracer.read_traces(self.session_id),
                                             )
+                                        runner = self._get_compaction_runner()
+                                        outcome = await self._context_builder.force_compact_on_overflow(
+                                            self.session_id,
+                                            base_system_prompt=effective_base_prompt,
+                                            store=self._store,
+                                            runner=runner,
+                                            current_turn_user_entry_id=user_entry.entry_id,
+                                            tools=tool_definitions,
+                                            latest_usage=cp_usage,
+                                            subsequent_messages=cp_subseq,
+                                            model=self._model,
+                                            turn_id=self.turn_id,
+                                            step=event.step,
                                         )
-                                        prior_completed_steps += attempt_completed_steps
-                                        prior_new_messages.extend(attempt_new_messages)
-                                        prior_usage = prior_usage + attempt_usage
-                                        last_closed_usage = None
-                                        msgs_after_closed_usage = []
-                                        append_user_input = False
-                                        step_offset = prior_completed_steps
-                                        remaining_steps = max(
-                                            1, self._max_steps - prior_completed_steps
-                                        )
-                                        current_ctx = current_ctx.model_copy(
-                                            update={
-                                                "system_prompt": rebuilt_prompt,
-                                                "history": rebuilt_history,
-                                                "user_compaction_block": "",
-                                                "max_steps": remaining_steps,
-                                            }
-                                        )
-                                        retry_after_compaction = True
-                                        break
+                                        if (
+                                            outcome.compacted
+                                            and outcome.entry is not None
+                                            and outcome.event is not None
+                                        ):
+                                            self._store.append_entry(self.session_id, outcome.entry)
+                                            compacted_ev = outcome.event.model_copy(
+                                                update={"turn_id": self.turn_id, "step": event.step}
+                                            )
+                                            self._tracer.record(self.session_id, compacted_ev)
+                                            yield compacted_ev
 
-                                    failure_reason = (
-                                        outcome.error_reason or "forced compaction failed"
+                                            rebuilt_prompt, rebuilt_history = (
+                                                self._context_builder.rebuild_active_window(
+                                                    self.session_id,
+                                                    base_system_prompt=effective_base_prompt,
+                                                    store=self._store,
+                                                )
+                                            )
+                                            prior_completed_steps += attempt_completed_steps
+                                            prior_new_messages.extend(attempt_new_messages)
+                                            prior_usage = prior_usage + attempt_usage
+                                            attempt_completed_steps = 0
+                                            attempt_new_messages = []
+                                            attempt_usage = TokenUsage()
+                                            last_closed_usage = None
+                                            msgs_after_closed_usage = []
+                                            append_user_input = False
+                                            step_offset = prior_completed_steps
+                                            remaining_steps = max(
+                                                1, self._max_steps - prior_completed_steps
+                                            )
+                                            current_ctx = current_ctx.model_copy(
+                                                update={
+                                                    "system_prompt": rebuilt_prompt,
+                                                    "history": rebuilt_history,
+                                                    "user_compaction_block": "",
+                                                    "max_steps": remaining_steps,
+                                                }
+                                            )
+                                            retry_after_compaction = True
+                                            break
+
+                                        failure_reason = (
+                                            outcome.error_reason or "forced compaction failed"
+                                        )
+                                        final_event = _build_overflow_failure_turn_end(
+                                            turn_id=self.turn_id,
+                                            session_id=self.session_id,
+                                            steps_executed=(
+                                                prior_completed_steps + event.result.steps_executed
+                                            ),
+                                            new_messages=[*prior_new_messages, *attempt_new_messages],
+                                            usage=prior_usage + event.result.usage,
+                                            upstream_error=err,
+                                            failure_reason=failure_reason,
+                                            attempt_phase="compaction",
+                                        )
+                                    else:
+                                        final_event = _build_overflow_failure_turn_end(
+                                            turn_id=self.turn_id,
+                                            session_id=self.session_id,
+                                            steps_executed=(
+                                                prior_completed_steps + event.result.steps_executed
+                                            ),
+                                            new_messages=[*prior_new_messages, *attempt_new_messages],
+                                            usage=prior_usage + event.result.usage,
+                                            upstream_error=err,
+                                            failure_reason=(
+                                                "context still exceeded model limit after forced compaction"
+                                                if forced_compaction_attempted
+                                                else "active context builder does not support forced compaction"
+                                            ),
+                                            attempt_phase=(
+                                                "retry"
+                                                if forced_compaction_attempted
+                                                else "unsupported"
+                                            ),
+                                        )
+                                elif prior_completed_steps > 0 or not append_user_input:
+                                    merged_result = event.result.model_copy(
+                                        update={
+                                            "steps_executed": (
+                                                prior_completed_steps + event.result.steps_executed
+                                            ),
+                                            "new_messages": [
+                                                *prior_new_messages,
+                                                *event.result.new_messages,
+                                            ],
+                                            "usage": prior_usage + event.result.usage,
+                                        }
                                     )
-                                    final_event = _build_overflow_failure_turn_end(
-                                        turn_id=self.turn_id,
-                                        session_id=self.session_id,
-                                        steps_executed=(
-                                            prior_completed_steps + event.result.steps_executed
-                                        ),
-                                        new_messages=[*prior_new_messages, *attempt_new_messages],
-                                        usage=prior_usage + event.result.usage,
-                                        upstream_error=err,
-                                        failure_reason=failure_reason,
-                                        attempt_phase="compaction",
+                                    final_event = event.model_copy(
+                                        update={
+                                            "step": merged_result.steps_executed,
+                                            "result": merged_result,
+                                        }
                                     )
                                 else:
-                                    final_event = _build_overflow_failure_turn_end(
-                                        turn_id=self.turn_id,
-                                        session_id=self.session_id,
-                                        steps_executed=(
-                                            prior_completed_steps + event.result.steps_executed
-                                        ),
-                                        new_messages=[*prior_new_messages, *attempt_new_messages],
-                                        usage=prior_usage + event.result.usage,
-                                        upstream_error=err,
-                                        failure_reason=(
-                                            "context still exceeded model limit after forced compaction"
-                                            if forced_compaction_attempted
-                                            else "active context builder does not support forced compaction"
-                                        ),
-                                        attempt_phase=(
-                                            "retry"
-                                            if forced_compaction_attempted
-                                            else "unsupported"
-                                        ),
-                                    )
-                            elif prior_completed_steps > 0 or not append_user_input:
-                                merged_result = event.result.model_copy(
-                                    update={
-                                        "steps_executed": (
-                                            prior_completed_steps + event.result.steps_executed
-                                        ),
-                                        "new_messages": [
-                                            *prior_new_messages,
-                                            *event.result.new_messages,
-                                        ],
-                                        "usage": prior_usage + event.result.usage,
-                                    }
-                                )
-                                final_event = event.model_copy(
-                                    update={
-                                        "step": merged_result.steps_executed,
-                                        "result": merged_result,
-                                    }
-                                )
-                            else:
-                                final_event = event
+                                    final_event = event
 
-                            self._result = final_event.result
-                            if self._memory_manager is not None:
-                                new_memories = self._memory_manager.record_turn(
-                                    self.session_id,
-                                    final_event.result,
-                                    user_input=self._user_input,
-                                    store=self._store,
-                                )
-                                if new_memories:
-                                    self._store.append_entries(self.session_id, new_memories)
-
-                            if (
-                                isinstance(self._context_builder, WindowContextBuilder)
-                                and final_event.result.status in ("completed", "max_steps")
-                                and not self._cancel_token.is_cancelled
-                            ):
-                                if last_closed_usage is not None:
-                                    cp_usage = last_closed_usage
-                                    cp_subseq = msgs_after_closed_usage
-                                else:
-                                    cp_usage, cp_subseq = _resolve_calibrated_usage(
-                                        self._store.load_entries(self.session_id),
-                                        self._tracer.read_traces(self.session_id),
-                                    )
-                                runner = self._get_compaction_runner()
-                                outcome = await self._context_builder.maybe_compact_after_turn(
-                                    self.session_id,
-                                    base_system_prompt=effective_base_prompt,
-                                    store=self._store,
-                                    runner=runner,
-                                    tools=tool_definitions,
-                                    latest_usage=cp_usage,
-                                    subsequent_messages=cp_subseq,
-                                    model=self._model,
-                                    turn_id=self.turn_id,
-                                    step=final_event.step,
-                                )
-                                if (
-                                    outcome.compacted
-                                    and outcome.entry is not None
-                                    and outcome.event is not None
-                                ):
-                                    self._store.append_entry(self.session_id, outcome.entry)
-                                    compacted_ev = outcome.event.model_copy(
-                                        update={"turn_id": self.turn_id, "step": final_event.step}
-                                    )
-                                    self._tracer.record(self.session_id, compacted_ev)
-                                    yield compacted_ev
-
-                            self._tracer.record(self.session_id, final_event)
-                            yield final_event
-                            break
-
-                        self._tracer.record(self.session_id, event)
-                        if isinstance(event, StepStartEvent):
-                            step_assistant_msg = None
-                            step_tool_msgs = []
-                            step_assistant_usage = None
-                        elif isinstance(event, AssistantEndEvent):
-                            step_assistant_msg = event.message
-                            step_assistant_usage = event.usage
-                        elif isinstance(event, ToolEndEvent):
-                            step_tool_msgs.append(ToolMessage.from_result(event.result))
-                        elif isinstance(event, StepEndEvent):
-                            _persist_closed_step(
-                                self._store,
-                                self.session_id,
-                                event.outcome,
-                                step_assistant_msg,
-                                step_tool_msgs,
-                            )
-                            if event.outcome != "error" and step_assistant_msg is not None:
-                                attempt_completed_steps += 1
-                                if step_assistant_usage is not None:
-                                    attempt_usage = attempt_usage + step_assistant_usage
-                                if step_assistant_msg.tool_calls and len(step_tool_msgs) == len(
-                                    step_assistant_msg.tool_calls
-                                ):
-                                    closed_msgs: list[Message] = [
-                                        step_assistant_msg,
-                                        *step_tool_msgs,
-                                    ]
-                                elif not step_tool_msgs and (
-                                    event.outcome == "completed"
-                                    or step_assistant_msg.content != ""
-                                ):
-                                    closed_msgs = [step_assistant_msg]
-                                else:
-                                    closed_msgs = []
-                                attempt_new_messages.extend(closed_msgs)
+                                self._result = final_event.result
+                                if self._memory_manager is not None:
+                                    try:
+                                        new_memories = self._memory_manager.record_turn(
+                                            self.session_id,
+                                            final_event.result,
+                                            user_input=self._user_input,
+                                            store=self._store,
+                                        )
+                                        if new_memories:
+                                            self._store.append_entries(self.session_id, new_memories)
+                                    except Exception:
+                                        pass
 
                                 if (
-                                    step_assistant_usage is not None
-                                    and (
-                                        step_assistant_usage.prompt_tokens
-                                        + step_assistant_usage.completion_tokens
-                                    )
-                                    > 0
+                                    isinstance(self._context_builder, WindowContextBuilder)
+                                    and final_event.result.status in ("completed", "max_steps")
+                                    and not self._cancel_token.is_cancelled
                                 ):
-                                    last_closed_usage = step_assistant_usage
-                                    msgs_after_closed_usage = list(step_tool_msgs)
-                                elif last_closed_usage is not None:
-                                    msgs_after_closed_usage.extend(closed_msgs)
-                            step_assistant_msg = None
-                            step_tool_msgs = []
-                            step_assistant_usage = None
-                        yield event
-                finally:
-                    await _close_async_iter(loop_iter)
+                                    try:
+                                        if last_closed_usage is not None:
+                                            cp_usage = last_closed_usage
+                                            cp_subseq = msgs_after_closed_usage
+                                        else:
+                                            cp_usage, cp_subseq = _resolve_calibrated_usage(
+                                                self._store.load_entries(self.session_id),
+                                                self._tracer.read_traces(self.session_id),
+                                            )
+                                        runner = self._get_compaction_runner()
+                                        outcome = await self._context_builder.maybe_compact_after_turn(
+                                            self.session_id,
+                                            base_system_prompt=effective_base_prompt,
+                                            store=self._store,
+                                            runner=runner,
+                                            tools=tool_definitions,
+                                            latest_usage=cp_usage,
+                                            subsequent_messages=cp_subseq,
+                                            model=self._model,
+                                            turn_id=self.turn_id,
+                                            step=final_event.step,
+                                        )
+                                        if (
+                                            outcome.compacted
+                                            and outcome.entry is not None
+                                            and outcome.event is not None
+                                        ):
+                                            self._store.append_entry(self.session_id, outcome.entry)
+                                            compacted_ev = outcome.event.model_copy(
+                                                update={"turn_id": self.turn_id, "step": final_event.step}
+                                            )
+                                            self._tracer.record(self.session_id, compacted_ev)
+                                            yield compacted_ev
+                                    except Exception:
+                                        pass
 
-                if not retry_after_compaction:
-                    break
+                                self._tracer.record(self.session_id, final_event)
+                                turn_end_emitted = True
+                                yield final_event
+                                break
+
+                            self._tracer.record(self.session_id, event)
+                            if isinstance(event, StepStartEvent):
+                                active_step = event.step
+                                step_assistant_msg = None
+                                step_tool_msgs = []
+                                step_assistant_usage = None
+                            elif isinstance(event, AssistantEndEvent):
+                                step_assistant_msg = event.message
+                                step_assistant_usage = event.usage
+                            elif isinstance(event, ToolEndEvent):
+                                step_tool_msgs.append(ToolMessage.from_result(event.result))
+                            elif isinstance(event, StepEndEvent):
+                                _persist_closed_step(
+                                    self._store,
+                                    self.session_id,
+                                    event.outcome,
+                                    step_assistant_msg,
+                                    step_tool_msgs,
+                                )
+                                if event.outcome != "error" and step_assistant_msg is not None:
+                                    attempt_completed_steps += 1
+                                    if step_assistant_usage is not None:
+                                        attempt_usage = attempt_usage + step_assistant_usage
+                                    if step_assistant_msg.tool_calls and len(step_tool_msgs) == len(
+                                        step_assistant_msg.tool_calls
+                                    ):
+                                        closed_msgs: list[Message] = [
+                                            step_assistant_msg,
+                                            *step_tool_msgs,
+                                        ]
+                                    elif not step_tool_msgs and (
+                                        event.outcome == "completed"
+                                        or step_assistant_msg.content != ""
+                                    ):
+                                        closed_msgs = [step_assistant_msg]
+                                    else:
+                                        closed_msgs = []
+                                    attempt_new_messages.extend(closed_msgs)
+
+                                    if (
+                                        step_assistant_usage is not None
+                                        and (
+                                            step_assistant_usage.prompt_tokens
+                                            + step_assistant_usage.completion_tokens
+                                        )
+                                        > 0
+                                    ):
+                                        last_closed_usage = step_assistant_usage
+                                        msgs_after_closed_usage = list(step_tool_msgs)
+                                    elif last_closed_usage is not None:
+                                        msgs_after_closed_usage.extend(closed_msgs)
+                                step_assistant_msg = None
+                                step_tool_msgs = []
+                                step_assistant_usage = None
+                                active_step = None
+                            yield event
+                    finally:
+                        await _close_async_iter(loop_iter)
+
+                    if not retry_after_compaction:
+                        break
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                if turn_end_emitted:
+                    return
+                if active_step is not None:
+                    step_end_err = StepEndEvent(
+                        turn_id=self.turn_id,
+                        step=active_step,
+                        outcome="error",
+                        duration_ms=0,
+                    )
+                    with suppress(Exception):
+                        self._tracer.record(self.session_id, step_end_err)
+                    yield step_end_err
+                total_steps = prior_completed_steps + attempt_completed_steps
+                total_messages = [*prior_new_messages, *attempt_new_messages]
+                total_usage = prior_usage + attempt_usage
+                err_info = _error_info_from_turn_exception(exc)
+                result = TurnResult(
+                    turn_id=self.turn_id,
+                    session_id=self.session_id,
+                    status="error",
+                    final_answer="",
+                    steps_executed=total_steps,
+                    new_messages=total_messages,
+                    usage=total_usage,
+                    error=err_info,
+                )
+                self._result = result
+                err_event = TurnEndEvent(
+                    turn_id=self.turn_id,
+                    step=total_steps,
+                    result=result,
+                    error=err_info,
+                )
+                with suppress(Exception):
+                    self._tracer.record(self.session_id, err_event)
+                yield err_event
 
 
 class AgentHarness:

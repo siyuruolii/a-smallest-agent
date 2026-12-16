@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 from pathlib import Path
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 from smallest_agent.types import (
     AgentEvent,
@@ -79,22 +79,31 @@ class Tracer:
             event_type=event.type,
             event=event,
         )
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("a", encoding="utf-8") as f:
-            f.write(entry.model_dump_json() + "\n")
-            f.flush()
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("a", encoding="utf-8") as f:
+                f.write(entry.model_dump_json() + "\n")
+                f.flush()
+        except OSError:
+            return None
         return entry
 
     def read_traces(self, session_id: str) -> list[TraceRecord]:
         """Read all persisted trace records for `session_id` in append order."""
         path = self.trace_path(session_id)
-        if not path.exists():
+        try:
+            if not path.exists():
+                return []
+            records: list[TraceRecord] = []
+            with path.open("r", encoding="utf-8") as f:
+                for line in f:
+                    raw = line.strip()
+                    if not raw:
+                        continue
+                    try:
+                        records.append(TraceRecord.model_validate_json(raw))
+                    except (ValidationError, ValueError):
+                        continue
+            return records
+        except (OSError, UnicodeDecodeError):
             return []
-        records: list[TraceRecord] = []
-        with path.open("r", encoding="utf-8") as f:
-            for line in f:
-                raw = line.strip()
-                if not raw:
-                    continue
-                records.append(TraceRecord.model_validate_json(raw))
-        return records

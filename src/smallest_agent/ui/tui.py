@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
+import sys
 from collections.abc import Sequence
 from pathlib import Path
 
+from pydantic import ValidationError
 from textual import on, work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
@@ -33,6 +36,7 @@ from smallest_agent.types import (
 )
 from smallest_agent.ui._demo import create_demo_adapter
 from smallest_agent.ui.errors import (
+    error_info_from_exception,
     format_compaction_chat_divider,
     format_compaction_entry_chat_divider,
     format_compaction_inspector_line,
@@ -184,6 +188,7 @@ class SmallestAgentApp(App[None]):
         self._initial_session_id = session_id
         self.current_session_id: str = ""
         self._active_streams: dict[str, TurnStream] = {}
+        self._startup_error: Exception | None = None
 
     def compose(self) -> ComposeResult:
         yield Header(show_clock=False)
@@ -213,21 +218,25 @@ class SmallestAgentApp(App[None]):
         yield Footer()
 
     async def on_mount(self) -> None:
-        sessions = self.harness.list_sessions()
-        existing_ids = {item.session_id for item in sessions}
-        if self._initial_session_id is not None:
-            if self._initial_session_id not in existing_ids:
-                self.harness.create_session(title="", session_id=self._initial_session_id)
-            self.current_session_id = self._initial_session_id
-        elif sessions:
-            self.current_session_id = sessions[0].session_id
-        else:
-            header = self.harness.create_session(title="Session 1")
-            self.current_session_id = header.session_id
+        try:
+            sessions = self.harness.list_sessions()
+            existing_ids = {item.session_id for item in sessions}
+            if self._initial_session_id is not None:
+                if self._initial_session_id not in existing_ids:
+                    self.harness.create_session(title="", session_id=self._initial_session_id)
+                self.current_session_id = self._initial_session_id
+            elif sessions:
+                self.current_session_id = sessions[0].session_id
+            else:
+                header = self.harness.create_session(title="Session 1")
+                self.current_session_id = header.session_id
 
-        await self._refresh_session_list()
-        self._load_session_view(self.current_session_id)
-        self.query_one("#chat-input", Input).focus()
+            await self._refresh_session_list()
+            self._load_session_view(self.current_session_id)
+            self.query_one("#chat-input", Input).focus()
+        except Exception as exc:
+            self._startup_error = exc
+            self.exit(return_code=1)
 
     async def _refresh_session_list(self) -> None:
         list_view = self.query_one("#session-list", ListView)
@@ -374,30 +383,56 @@ class SmallestAgentApp(App[None]):
         )
         return resolved
 
+    def _render_error_ui(self, session_id: str, exc: Exception) -> None:
+        err = error_info_from_exception(exc)
+        self.query_one("#inspector-thought", Static).update("")
+        self.query_one("#streaming-preview", Static).update("")
+        self.query_one("#chat-log", RichLog).write(f"[Error] {format_user_error(err)}")
+        self.query_one("#inspector-log", RichLog).write(
+            f"[error] code={err.code} message={err.message}"
+        )
+        self._safe_update_status_bar(session_id, f"error ({err.code})")
+
     async def create_session(self, title: str = "") -> str:
         """Create a new session, switch to it, and refresh UI panes."""
-        count = len(self.harness.list_sessions()) + 1
-        header = self.harness.create_session(title=title or f"Session {count}")
+        try:
+            count = len(self.harness.list_sessions()) + 1
+            header = self.harness.create_session(title=title or f"Session {count}")
+        except Exception as exc:
+            self._render_error_ui(self.current_session_id, exc)
+            return self.current_session_id
         await self.switch_session(header.session_id)
         return header.session_id
 
     async def switch_session(self, session_id: str) -> None:
         """Switch active view to `session_id`."""
         self.current_session_id = session_id
-        await self._refresh_session_list()
-        self._load_session_view(session_id)
+        try:
+            await self._refresh_session_list()
+            self._load_session_view(session_id)
+        except Exception as exc:
+            self._render_error_ui(session_id, exc)
         self.query_one("#chat-input", Input).focus()
 
     async def action_new_session(self) -> None:
         await self.create_session()
 
+    def _safe_update_status_bar(self, session_id: str, status_text: str) -> None:
+        try:
+            self._render_status_bar(session_id, status_text)
+        except Exception:
+            sid_prefix = session_id[:8] if session_id else "-"
+            self.query_one("#status-bar", Static).update(
+                f"Session: {sid_prefix} | Status: {status_text}"
+            )
+
     def action_interrupt(self) -> None:
         stream = self._active_streams.get(self.current_session_id)
         if stream is not None:
             stream.cancel("用户中断")
-            self._render_status_bar(self.current_session_id, "Cancelling (用户中断)...")
+            self._safe_update_status_bar(self.current_session_id, "Cancelling (用户中断)...")
         else:
-            self._render_status_bar(self.current_session_id, "No active turn to stop")
+            self._safe_update_status_bar(self.current_session_id, "No active turn to stop")
 
     @on(Button.Pressed, "#new-session-btn")
     async def _on_new_session_pressed(self) -> None:
@@ -428,7 +463,7 @@ class SmallestAgentApp(App[None]):
             return
         target_sid = self.current_session_id
         if target_sid in self._active_streams:
-            self._render_status_bar(
+            self._safe_update_status_bar(
                 target_sid, "Busy (press Ctrl+X or Stop to interrupt)"
             )
             return
@@ -437,17 +472,12 @@ class SmallestAgentApp(App[None]):
 
     @work(exclusive=False)
     async def _run_turn_worker(self, session_id: str, user_input: str) -> None:
-        stream = self.harness.stream_turn(session_id, user_input)
-        self._active_streams[session_id] = stream
+        stream: TurnStream | None = None
 
         chat_log = self.query_one("#chat-log", RichLog)
         streaming_preview = self.query_one("#streaming-preview", Static)
         inspector_thought = self.query_one("#inspector-thought", Static)
         inspector_log = self.query_one("#inspector-log", RichLog)
-
-        if session_id == self.current_session_id:
-            chat_log.write(f"User: {user_input}")
-            self._render_status_bar(session_id, "Running")
 
         thought_buf = ""
         text_buf = ""
@@ -456,6 +486,12 @@ class SmallestAgentApp(App[None]):
         summary_updated_on_end = False
 
         try:
+            if session_id == self.current_session_id:
+                chat_log.write(f"User: {user_input}")
+                self._render_status_bar(session_id, "Running")
+
+            stream = self.harness.stream_turn(session_id, user_input)
+            self._active_streams[session_id] = stream
             async for event in stream:
                 is_visible = session_id == self.current_session_id
                 if isinstance(event, TurnStartEvent):
@@ -533,11 +569,20 @@ class SmallestAgentApp(App[None]):
                             )
                         self._update_inspector_summary(session_id, state=state)
                         summary_updated_on_end = True
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            if session_id == self.current_session_id:
+                self._render_error_ui(session_id, exc)
         finally:
-            await stream.aclose()
+            if stream is not None:
+                await stream.aclose()
             self._active_streams.pop(session_id, None)
             if session_id == self.current_session_id and not summary_updated_on_end:
-                self._update_inspector_summary(session_id)
+                try:
+                    self._update_inspector_summary(session_id)
+                except Exception:
+                    pass
 
 
 def _build_arg_parser() -> argparse.ArgumentParser:
@@ -558,8 +603,25 @@ def _build_arg_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> None:
     """Sync TUI entry point."""
     args = _build_arg_parser().parse_args(argv)
-    app = SmallestAgentApp(cwd=args.cwd, session_id=args.session, demo=args.demo)
-    app.run()
+    try:
+        app = SmallestAgentApp(cwd=args.cwd, session_id=args.session, demo=args.demo)
+        app.run()
+    except (ValidationError, ValueError, OSError) as exc:
+        err = error_info_from_exception(exc, default_code="CONFIG_ERROR")
+        sys.stderr.write(f"[error] {format_user_error(err)}\n")
+        raise SystemExit(1) from exc
+
+    if app._startup_error is not None:
+        default_code = (
+            "CONFIG_ERROR"
+            if isinstance(app._startup_error, (ValidationError, ValueError))
+            else "INTERNAL_ERROR"
+        )
+        err = error_info_from_exception(app._startup_error, default_code=default_code)
+        sys.stderr.write(f"[error] {format_user_error(err)}\n")
+        raise SystemExit(1)
+    if app.return_code:
+        raise SystemExit(app.return_code)
 
 
 if __name__ == "__main__":

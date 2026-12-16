@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
-from smallest_agent.types import CompactionEntry, ContextCompactedEvent, ErrorInfo
+from smallest_agent.types import (
+    CompactionEntry,
+    ContextCompactedEvent,
+    ErrorInfo,
+    ProtocolValidationError,
+)
 
 _ERROR_EXPLANATIONS: dict[str, str] = {
     "CONTEXT_OVERFLOW_COMPACTION_FAILED": (
@@ -23,7 +28,30 @@ _ERROR_EXPLANATIONS: dict[str, str] = {
     "BAD_REQUEST": "模型请求参数无效，请检查请求内容或模型配置。",
     "UNPROCESSABLE_ENTITY": "模型请求参数校验失败，请检查请求内容或模型配置。",
     "INCOMPLETE_STREAM": "模型响应流意外中断且未正常结束，请重试。",
+    "CONFIG_ERROR": "配置参数无效，请检查 `.env` 或环境变量配置。",
+    "STORAGE_ERROR": "本地会话存储读写失败，请检查工作区目录权限或磁盘空间。",
+    "PROTOCOL_ERROR": "会话历史消息协议不一致，建议新建 Session 后继续。",
+    "INTERNAL_ERROR": "运行时发生意外内部错误，请查看日志或重试。",
 }
+
+
+def error_info_from_exception(
+    exc: Exception,
+    *,
+    default_code: str = "INTERNAL_ERROR",
+) -> ErrorInfo:
+    """Normalize an arbitrary exception into a serializable `ErrorInfo`."""
+    if isinstance(exc, ProtocolValidationError):
+        code = "PROTOCOL_ERROR"
+    elif isinstance(exc, (OSError, UnicodeDecodeError)):
+        code = "STORAGE_ERROR"
+    else:
+        code = default_code
+    return ErrorInfo(
+        code=code,
+        message=str(exc) or type(exc).__name__,
+        retryable=False,
+    )
 
 
 def format_user_error(error: ErrorInfo) -> str:
