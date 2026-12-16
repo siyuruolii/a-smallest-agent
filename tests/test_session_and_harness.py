@@ -16,7 +16,7 @@ from smallest_agent.harness import AgentHarness, TurnStream
 from smallest_agent.llm.base import ProviderError
 from smallest_agent.llm.fake_adapter import FakeAdapter
 from smallest_agent.runtime.tracer import DELTA_EVENT_TYPES, Tracer
-from smallest_agent.session.store import SessionStore
+from smallest_agent.session.store import PersistedSessionState, SessionStore
 from smallest_agent.tools import (
     AgentTool,
     ToolArgs,
@@ -31,10 +31,13 @@ from smallest_agent.types import (
     AssistantEvent,
     AssistantMessage,
     CompactionEntry,
+    ContextCompactedEvent,
+    DeterministicFacts,
     LLMRequest,
     MemoryEntry,
     MessageEntry,
     SessionHeaderEntry,
+    SessionStateSummary,
     TextDelta,
     ThinkingDelta,
     TokenUsage,
@@ -582,3 +585,330 @@ def test_harness_accepts_config_overrides_and_reads_empty_traces(tmp_path: Path)
     assert harness.read_traces("missing-session") == []
     assert harness.get_chat_history("missing-session") == []
     assert harness.list_sessions() == []
+
+
+def test_session_store_header_snapshot_and_load_todos_snapshot(tmp_path: Path) -> None:
+    store = SessionStore(tmp_path)
+    created = store.create_session(
+        title="Frozen",
+        session_id="s_hdr",
+        system_prompt="Frozen Header Prompt",
+        context_window_tokens=65536,
+    )
+    assert created.system_prompt == "Frozen Header Prompt"
+    assert created.context_window_tokens == 65536
+    ensured = store.ensure_session(
+        "s_hdr",
+        title="Ignored",
+        system_prompt="Different Prompt",
+        context_window_tokens=1000,
+    )
+    assert ensured.system_prompt == "Frozen Header Prompt"
+    assert ensured.context_window_tokens == 65536
+
+    assert store.load_todos_snapshot("s_hdr") == []
+    todos_file = store.session_path("s_hdr").parent / "todos.json"
+    todos_file.write_text(
+        '{"next_seq": 2, "items": [{"id": "todo_1", "title": "Check store", "status": "open"}]}\n',
+        encoding="utf-8",
+    )
+    snap = store.load_todos_snapshot("s_hdr")
+    assert snap == [{"id": "todo_1", "title": "Check store", "status": "open"}]
+
+    with pytest.raises(ValueError):
+        store.load_todos_snapshot("../escape")
+
+
+async def test_abnormal_previous_turn_reminders_for_error_max_steps_and_interrupted(
+    tmp_path: Path,
+) -> None:
+    # 1. Error turn -> next turn gets [Previous Turn] error reminder; turn after that clears it.
+    adapter_err = FakeAdapter(
+        steps=[
+            [ProviderError("STREAM_BROKEN", "Upstream drop", retryable=False, partial=False)],
+            AssistantDone(text="Recovered.", finish_reason="stop"),
+            AssistantDone(text="Normal follow-up.", finish_reason="stop"),
+        ]
+    )
+    harness_err = AgentHarness(tmp_path, adapter_err, system_prompt="Sys")
+    r_err, _ = await harness_err.run_turn("s_abn_err", "Turn 1 fails")
+    assert r_err.status == "error"
+
+    r_rec, _ = await harness_err.run_turn("s_abn_err", "Turn 2 recovers")
+    assert r_rec.status == "completed"
+    u2 = adapter_err.requests[1].messages[-1]
+    assert isinstance(u2, UserMessage)
+    assert u2.content == "Turn 2 recovers"
+    assert any("[Previous Turn]" in rem and "status=error" in rem and "STREAM_BROKEN" in rem for rem in u2.reminders)
+
+    r_ok, _ = await harness_err.run_turn("s_abn_err", "Turn 3 normal")
+    assert r_ok.status == "completed"
+    u3 = adapter_err.requests[2].messages[-1]
+    assert isinstance(u3, UserMessage)
+    assert u3.reminders == []
+
+    # 2. max_steps turn -> next turn gets [Previous Turn] max_steps reminder.
+    tc = ToolCall(
+        id="tc_max_1",
+        name="calculator",
+        arguments={"expression": "1 + 1"},
+        raw_arguments='{"expression":"1 + 1"}',
+    )
+    adapter_max = FakeAdapter(
+        steps=[
+            AssistantDone(text="", tool_calls=[tc], finish_reason="tool_calls"),
+            AssistantDone(text="Done after max_steps.", finish_reason="stop"),
+        ]
+    )
+    harness_max = AgentHarness(tmp_path, adapter_max, system_prompt="Sys")
+    r_max, _ = await harness_max.run_turn("s_abn_max", "Loop", max_steps=1)
+    assert r_max.status == "max_steps"
+
+    r_after_max, _ = await harness_max.run_turn("s_abn_max", "Continue")
+    assert r_after_max.status == "completed"
+    u_after_max = adapter_max.requests[1].messages[-1]
+    assert isinstance(u_after_max, UserMessage)
+    assert any("[Previous Turn]" in rem and "status=max_steps" in rem for rem in u_after_max.reminders)
+
+    # 3. Interrupted turn -> persisted on disk MessageEntry with pure content & reminder.
+    started = asyncio.Event()
+    release = asyncio.Event()
+    registry = build_default_registry()
+    registry.register(_BlockingTool(started, release))
+    tc_block = ToolCall(
+        id="tc_blk",
+        name="blocking_step",
+        arguments={"label": "wait"},
+        raw_arguments='{"label":"wait"}',
+    )
+    adapter_int = FakeAdapter(
+        steps=[
+            AssistantDone(text="", tool_calls=[tc_block], finish_reason="tool_calls"),
+            AssistantDone(text="Resumed.", finish_reason="stop"),
+        ]
+    )
+    harness_int = AgentHarness(tmp_path, adapter_int, registry=registry)
+    stream = harness_int.stream_turn("s_abn_int", "Block")
+
+    async def _do_cancel() -> None:
+        await started.wait()
+        stream.cancel("用户中断")
+
+    cancel_task = asyncio.create_task(_do_cancel())
+    async for _ in stream:
+        pass
+    await cancel_task
+    assert stream.result is not None and stream.result.status == "interrupted"
+
+    r_after_int, _ = await harness_int.run_turn("s_abn_int", "Continue after cancel")
+    assert r_after_int.status == "completed"
+    u_after_int = adapter_int.requests[1].messages[-1]
+    assert isinstance(u_after_int, UserMessage)
+    assert any("[Previous Turn]" in rem and "status=interrupted" in rem for rem in u_after_int.reminders)
+    chat_hist = harness_int.get_chat_history("s_abn_int")
+    persisted_u2 = [
+        e.message for e in chat_hist if isinstance(e, MessageEntry) and isinstance(e.message, UserMessage)
+    ][-1]
+    assert persisted_u2.content == "Continue after cancel"
+    assert persisted_u2.reminders == u_after_int.reminders
+
+
+async def test_turn_stream_emits_context_compacted_before_turn_end_and_traces(tmp_path: Path) -> None:
+    cfg = load_config(
+        openai_api_key="sk-test",
+        context_window_tokens=8000,
+        compaction_trigger_ratio=0.75,
+        compaction_low_watermark_ratio=0.50,
+        compaction_protected_turns=2,
+    )
+    valid_summary = (
+        "## Goal & Constraints\nTest harness wiring.\n\n"
+        "## Decisions & State Evolution\n- Keep it clean.\n\n"
+        "## Completed Work\n- Answered turn 1.\n\n"
+        "## Active Context & Open Items\n- Ready for turn 2."
+    )
+    adapter = FakeAdapter(
+        steps=[
+            # Turn 1: below 75% (5900 < 6000) -> no compaction
+            AssistantDone(
+                text="First reply.",
+                finish_reason="stop",
+                usage=TokenUsage(prompt_tokens=5850, completion_tokens=50, total_tokens=5900),
+            ),
+            # Turn 2: reaches 75% (5980 + 60 = 6040 >= 6000) -> triggers compaction at turn end
+            AssistantDone(
+                text="Second reply.",
+                finish_reason="stop",
+                usage=TokenUsage(prompt_tokens=5980, completion_tokens=60, total_tokens=6040),
+            ),
+            # Compaction call via AdapterCompactionRunner
+            [
+                TextDelta(delta=valid_summary[:40]),
+                TextDelta(delta=valid_summary[40:]),
+                AssistantDone(text=valid_summary, finish_reason="stop"),
+            ],
+        ]
+    )
+    harness = AgentHarness(tmp_path, adapter, config=cfg, system_prompt="Sys")
+
+    res1, ev1 = await harness.run_turn("s_harness_comp", "Turn 1")
+    assert res1.status == "completed"
+    assert not any(isinstance(e, ContextCompactedEvent) for e in ev1)
+
+    res2, ev2 = await harness.run_turn("s_harness_comp", "Turn 2")
+    assert res2.status == "completed"
+    comp_indices = [i for i, e in enumerate(ev2) if isinstance(e, ContextCompactedEvent)]
+    turn_end_indices = [i for i, e in enumerate(ev2) if isinstance(e, TurnEndEvent)]
+    assert len(comp_indices) == 1
+    assert len(turn_end_indices) == 1
+    assert comp_indices[0] < turn_end_indices[0]
+
+    comp_ev = ev2[comp_indices[0]]
+    assert isinstance(comp_ev, ContextCompactedEvent)
+    assert comp_ev.mode == "structured"
+    assert comp_ev.trigger == "threshold"
+    assert comp_ev.tokens_before == 6040
+
+    traces = harness.read_traces("s_harness_comp")
+    trace_types = [t.event_type for t in traces]
+    assert "context_compacted" in trace_types
+    assert trace_types.index("context_compacted") < len(trace_types) - 1
+    assert trace_types[-1] == "turn_end"
+
+
+async def test_session_state_aggregation_and_non_mutating_inspect(tmp_path: Path) -> None:
+    cfg = load_config(
+        openai_api_key="sk-test",
+        context_window_tokens=8000,
+        compaction_trigger_ratio=0.75,
+        compaction_low_watermark_ratio=0.50,
+    )
+    adapter_1 = FakeAdapter(
+        steps=[
+            AssistantDone(
+                text="",
+                tool_calls=[
+                    ToolCall(
+                        id="tc_todo_state",
+                        name="todo_add",
+                        arguments={"title": "Keep state intact"},
+                        raw_arguments='{"title":"Keep state intact"}',
+                    )
+                ],
+                finish_reason="tool_calls",
+                usage=TokenUsage(prompt_tokens=100, completion_tokens=20, total_tokens=120),
+            ),
+            AssistantDone(
+                text="Added todo_1.",
+                finish_reason="stop",
+                usage=TokenUsage(prompt_tokens=1500, completion_tokens=100, total_tokens=1600),
+            ),
+        ]
+    )
+    harness_1 = AgentHarness(
+        tmp_path,
+        adapter_1,
+        config=cfg,
+        system_prompt="Frozen State Prompt",
+    )
+    created = harness_1.create_session(title="State Test", session_id="s_state")
+    assert created.system_prompt == "Frozen State Prompt"
+    assert created.context_window_tokens == 8000
+
+    res1, _ = await harness_1.run_turn("s_state", "记住：测试状态聚合")
+    assert res1.status == "completed"
+
+    # Append a CompactionEntry to verify active_compaction & compaction_count aggregation
+    entries_before = harness_1.store.load_entries("s_state")
+    first_kept = next(e.entry_id for e in entries_before if isinstance(e, MessageEntry))
+    comp_entry = CompactionEntry(
+        mode="structured",
+        trigger="threshold",
+        summary=(
+            "## Goal & Constraints\nKeep state.\n\n"
+            "## Decisions & State Evolution\n- None.\n\n"
+            "## Completed Work\n- Added todo.\n\n"
+            "## Active Context & Open Items\n- todo_1."
+        ),
+        deterministic_facts=DeterministicFacts(todo_refs=["todo_1 [open]: Keep state intact"]),
+        first_kept_entry_id=first_kept,
+        compacted_count=0,
+        compacted_turns=0,
+        revision=1,
+        tokens_before=1600,
+        tokens_after=600,
+    )
+    harness_1.store.append_entry("s_state", comp_entry)
+
+    persisted = harness_1.store.load_session_state("s_state")
+    assert isinstance(persisted, PersistedSessionState)
+    assert persisted.header is not None
+    assert persisted.header.system_prompt == "Frozen State Prompt"
+    assert len(persisted.compactions) == 1
+    assert persisted.active_compaction == comp_entry
+    assert len(persisted.memories) == 2
+    assert len(persisted.todos) == 1
+    assert persisted.todos[0]["id"] == "todo_1"
+    assert persisted.todos[0]["title"] == "Keep state intact"
+    assert persisted.todos[0]["status"] == "open"
+
+    with pytest.raises(ValueError):
+        harness_1.store.load_session_state("../bad")
+
+    # Restart with a fresh harness and inspect get_session_state() BEFORE running the next turn.
+    adapter_2 = FakeAdapter(steps=[AssistantDone(text="Resumed ok.", finish_reason="stop")])
+    harness_2 = AgentHarness(tmp_path, adapter_2, config=cfg, system_prompt="Other Prompt")
+
+    summary = harness_2.get_session_state("s_state")
+    assert isinstance(summary, SessionStateSummary)
+    assert summary.session_id == "s_state"
+    assert summary.title == "State Test"
+    assert summary.context_window_tokens == 8000
+    assert summary.estimated_tokens > 0
+    assert 0.0 < summary.usage_ratio < 1.0
+    assert summary.compaction_count == 1
+    assert summary.active_compaction == comp_entry
+    assert summary.todos == persisted.todos
+    assert len(summary.memories) == 2
+    assert summary.traces_count == len(harness_2.read_traces("s_state"))
+
+    # Inspecting state MUST NOT mutate _seen_sessions or falsely clear is_resume!
+    assert "s_state" not in harness_2._seen_sessions
+    res2, _ = await harness_2.run_turn("s_state", "Next question after inspect")
+    assert res2.status == "completed"
+    sent_user = adapter_2.requests[0].messages[-1]
+    assert isinstance(sent_user, UserMessage)
+    assert any("[Todos]" in r and "todo_1: Keep state intact" in r for r in sent_user.reminders)
+
+    # Non-existent session returns clean empty summary without creating disk files
+    missing = harness_2.get_session_state("does-not-exist")
+    assert missing.estimated_tokens == 0
+    assert missing.usage_ratio == 0.0
+    assert not harness_2.store.session_exists("does-not-exist")
+
+
+def test_corrupted_todos_json_degrades_gracefully_and_no_private_context_imports(
+    tmp_path: Path,
+) -> None:
+    store = SessionStore(tmp_path)
+    store.create_session(session_id="s_corrupt_null")
+    todos_null = store.session_path("s_corrupt_null").parent / "todos.json"
+    todos_null.write_text('{"items": null}', encoding="utf-8")
+    assert store.load_todos_snapshot("s_corrupt_null") == []
+    assert store.load_session_state("s_corrupt_null").todos == []
+
+    store.create_session(session_id="s_corrupt_bytes")
+    todos_bytes = store.session_path("s_corrupt_bytes").parent / "todos.json"
+    todos_bytes.write_bytes(b"\xff\xfe\xfa\xfb")
+    assert store.load_todos_snapshot("s_corrupt_bytes") == []
+    assert store.load_session_state("s_corrupt_bytes").todos == []
+
+    # Verify harness.py never imports private (`_`-prefixed) symbols from session.context.
+    harness_path = Path(__file__).resolve().parents[1] / "src" / "smallest_agent" / "harness.py"
+    tree = ast.parse(harness_path.read_text(encoding="utf-8"), filename=str(harness_path))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module == "smallest_agent.session.context":
+            for alias in node.names:
+                assert not alias.name.startswith("_"), (
+                    f"harness.py must not import private symbol {alias.name} from session.context"
+                )

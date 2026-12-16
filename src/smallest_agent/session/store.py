@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
-from pydantic import TypeAdapter
+from pydantic import BaseModel, Field, TypeAdapter
 
 from smallest_agent.types import (
     CompactionEntry,
+    MemoryEntry,
     Message,
     MessageEntry,
     SessionEntry,
@@ -34,6 +37,23 @@ def _validate_session_id(session_id: str) -> str:
     return stripped
 
 
+class PersistedSessionState(BaseModel, frozen=True):
+    """Aggregated read-only snapshot of a session's `session.jsonl` and `todos.json`."""
+
+    session_id: str
+    header: SessionHeaderEntry | None = None
+    entries: list[SessionEntry] = Field(default_factory=list)
+    messages: list[MessageEntry] = Field(default_factory=list)
+    compactions: list[CompactionEntry] = Field(default_factory=list)
+    memories: list[MemoryEntry] = Field(default_factory=list)
+    todos: list[dict[str, Any]] = Field(default_factory=list)
+
+    @property
+    def active_compaction(self) -> CompactionEntry | None:
+        """Return the latest persisted `CompactionEntry`, if any."""
+        return self.compactions[-1] if self.compactions else None
+
+
 class SessionStore:
     """Append-only per-session `session.jsonl` store anchored under `cwd`."""
 
@@ -55,25 +75,97 @@ class SessionStore:
         path = self.session_path(session_id)
         return path.exists() and path.stat().st_size > 0
 
-    def create_session(self, title: str = "", session_id: str | None = None) -> SessionHeaderEntry:
+    def create_session(
+        self,
+        title: str = "",
+        session_id: str | None = None,
+        system_prompt: str = "",
+        context_window_tokens: int | None = None,
+    ) -> SessionHeaderEntry:
         """Create a new session with an initial `SessionHeaderEntry`."""
         sid = new_id() if session_id is None else _validate_session_id(session_id)
         if self.session_exists(sid):
             raise FileExistsError(f"Session '{sid}' already exists.")
-        header = SessionHeaderEntry(session_id=sid, title=title)
+        header = SessionHeaderEntry(
+            session_id=sid,
+            title=title,
+            system_prompt=system_prompt,
+            context_window_tokens=context_window_tokens,
+        )
         self.append_entry(sid, header)
         return header
 
-    def ensure_session(self, session_id: str, title: str = "") -> SessionHeaderEntry:
+    def ensure_session(
+        self,
+        session_id: str,
+        title: str = "",
+        system_prompt: str = "",
+        context_window_tokens: int | None = None,
+    ) -> SessionHeaderEntry:
         """Return the existing `SessionHeaderEntry`, or initialize the session if missing."""
         sid = _validate_session_id(session_id)
         if self.session_exists(sid):
             for entry in self.load_entries(sid):
                 if isinstance(entry, SessionHeaderEntry):
                     return entry
-        header = SessionHeaderEntry(session_id=sid, title=title)
+        header = SessionHeaderEntry(
+            session_id=sid,
+            title=title,
+            system_prompt=system_prompt,
+            context_window_tokens=context_window_tokens,
+        )
         self.append_entry(sid, header)
         return header
+
+    def load_todos_snapshot(self, session_id: str) -> list[dict[str, Any]]:
+        """Read `<cwd>/.smallest-agent/sessions/<sid>/todos.json` via stdlib `json`."""
+        todos_file = self.session_path(session_id).parent / "todos.json"
+        if not todos_file.exists():
+            return []
+        try:
+            raw = todos_file.read_text(encoding="utf-8").strip()
+            if not raw:
+                return []
+            data = json.loads(raw)
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            return []
+        if isinstance(data, dict):
+            items = data.get("items", [])
+        elif isinstance(data, list):
+            items = data
+        else:
+            return []
+        if not isinstance(items, list):
+            return []
+        return [dict(item) for item in items if isinstance(item, dict)]
+
+    def load_session_state(self, session_id: str) -> PersistedSessionState:
+        """Aggregate `session.jsonl` entries and read-only `todos.json` for `session_id`."""
+        valid_id = _validate_session_id(session_id)
+        entries = self.load_entries(valid_id)
+        header: SessionHeaderEntry | None = None
+        messages: list[MessageEntry] = []
+        compactions: list[CompactionEntry] = []
+        memories: list[MemoryEntry] = []
+        for entry in entries:
+            if isinstance(entry, SessionHeaderEntry) and header is None:
+                header = entry
+            elif isinstance(entry, MessageEntry):
+                messages.append(entry)
+            elif isinstance(entry, CompactionEntry):
+                compactions.append(entry)
+            elif isinstance(entry, MemoryEntry):
+                memories.append(entry)
+        todos = self.load_todos_snapshot(valid_id)
+        return PersistedSessionState(
+            session_id=valid_id,
+            header=header,
+            entries=entries,
+            messages=messages,
+            compactions=compactions,
+            memories=memories,
+            todos=todos,
+        )
 
     def list_sessions(self) -> list[SessionHeaderEntry]:
         """List all persisted sessions sorted from newest to oldest."""

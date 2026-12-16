@@ -149,6 +149,16 @@ def _auth_error() -> openai.AuthenticationError:
     return openai.AuthenticationError("Invalid API key", response=resp, body=None)
 
 
+def _bad_request_error(message: str, *, body: Any = None, status_code: int = 400) -> openai.APIStatusError:
+    req = httpx_mod.Request("POST", "https://api.example.com/v1/chat/completions")
+    resp = httpx_mod.Response(status_code, request=req)
+    if status_code == 400:
+        return openai.BadRequestError(message, response=resp, body=body)
+    if status_code == 422:
+        return openai.UnprocessableEntityError(message, response=resp, body=body)
+    return openai.APIStatusError(message, response=resp, body=body)
+
+
 def test_wire_payload_mapping_and_protocol_satisfaction() -> None:
     cfg = AgentConfig(_env_file=None, openai_model="gpt-4o-mini", max_tool_output_chars=50)
     adapter = OpenAIAdapter(settings=cfg, client=_FakeAsyncOpenAI([]))
@@ -560,3 +570,184 @@ async def test_openai_adapter_integrates_with_run_loop(tmp_path: Any) -> None:
     assert turn_end.result.status == "completed"
     assert turn_end.result.final_answer == "The answer is 42."
     assert turn_end.result.usage.total_tokens == 15
+
+
+def test_build_messages_renders_user_reminders_deterministically() -> None:
+    cfg = AgentConfig(_env_file=None, openai_model="gpt-4o-mini")
+    adapter = OpenAIAdapter(settings=cfg, client=_FakeAsyncOpenAI([]))
+    u_plain = UserMessage(content="Plain input")
+    u_rem = UserMessage(
+        content="Follow up",
+        reminders=["[Memory] [user_input | 2026-12-16T00:00:00+00:00] Prefer terse answers"],
+    )
+    req = LLMRequest(
+        system_prompt="Frozen sys",
+        messages=[
+            u_plain,
+            AssistantMessage(content="Ok"),
+            u_rem,
+        ],
+    )
+    wire = adapter.build_messages(req)
+    assert wire == [
+        {"role": "system", "content": "Frozen sys"},
+        {"role": "user", "content": "Plain input"},
+        {"role": "assistant", "content": "Ok"},
+        {"role": "user", "content": u_rem.to_llm_content()},
+    ]
+    assert "<system-reminder>" in wire[3]["content"]
+    assert u_rem.content == "Follow up"
+
+
+@pytest.mark.parametrize(
+    "exc_factory",
+    [
+        lambda: _bad_request_error(
+            "Model rejected request",
+            body={"error": {"code": "context_length_exceeded", "message": "limit hit"}},
+            status_code=400,
+        ),
+        lambda: _bad_request_error(
+            "This model's maximum context length is 8192 tokens.",
+            body={"code": "invalid_request_error"},
+            status_code=400,
+        ),
+        lambda: _bad_request_error(
+            "Prompt is too long: 150000 tokens > 128000 maximum",
+            body=None,
+            status_code=422,
+        ),
+        lambda: _bad_request_error(
+            "Payload has TOO MANY TOKENS for this endpoint.",
+            body={"detail": "too many tokens"},
+            status_code=413,
+        ),
+        lambda: _bad_request_error(
+            "Input length 99999 is too long for context window.",
+            body=None,
+            status_code=400,
+        ),
+        lambda: _bad_request_error(
+            "Request exceeds the context window of gpt-test.",
+            body=None,
+            status_code=400,
+        ),
+        lambda: ProviderError("context_length_exceeded", "upstream overflow", retryable=True),
+    ],
+)
+async def test_context_length_exceeded_classification_and_zero_auto_retry(
+    exc_factory: Any,
+) -> None:
+    client = _FakeAsyncOpenAI([exc_factory()])
+    adapter = OpenAIAdapter(
+        settings=AgentConfig(_env_file=None, max_retries=3),
+        client=client,
+        retry_base_delay_s=0.0,
+    )
+
+    with pytest.raises(ProviderError) as exc_info:
+        async for _ in adapter.stream(LLMRequest(messages=[UserMessage(content="huge")])):
+            pass
+
+    assert len(client.completions.calls) == 1
+    assert exc_info.value.code == "CONTEXT_LENGTH_EXCEEDED"
+    assert exc_info.value.retryable is False
+    assert exc_info.value.partial is False
+
+
+async def test_non_overflow_bad_request_stays_bad_request() -> None:
+    client = _FakeAsyncOpenAI(
+        [_bad_request_error("Unknown parameter 'foo'", body={"code": "invalid_param"}, status_code=400)]
+    )
+    adapter = OpenAIAdapter(
+        settings=AgentConfig(_env_file=None, max_retries=2),
+        client=client,
+        retry_base_delay_s=0.0,
+    )
+    with pytest.raises(ProviderError) as exc_info:
+        async for _ in adapter.stream(LLMRequest(messages=[UserMessage(content="hi")])):
+            pass
+    assert len(client.completions.calls) == 1
+    assert exc_info.value.code == "BAD_REQUEST"
+    assert exc_info.value.retryable is False
+
+
+@pytest.mark.parametrize(
+    "msg",
+    [
+        "input length and max_tokens exceed context limit: 210000 > 200000",
+        "The input token count (150000) exceeds the maximum number of tokens allowed (128000).",
+        "This model's maximum context length is 32768 tokens. However, decoder prompt (length 40000) is longer than the maximum model length of 32768.",
+    ],
+)
+async def test_provider_specific_overflow_messages_classify_as_context_length_exceeded(
+    msg: str,
+) -> None:
+    client = _FakeAsyncOpenAI([_bad_request_error(msg, body=None, status_code=400)])
+    adapter = OpenAIAdapter(
+        settings=AgentConfig(_env_file=None, max_retries=2),
+        client=client,
+        retry_base_delay_s=0.0,
+    )
+    with pytest.raises(ProviderError) as exc_info:
+        async for _ in adapter.stream(LLMRequest(messages=[UserMessage(content="huge")])):
+            pass
+    assert len(client.completions.calls) == 1
+    assert exc_info.value.code == "CONTEXT_LENGTH_EXCEEDED"
+    assert exc_info.value.retryable is False
+
+
+async def test_rate_limit_and_multiline_bad_request_are_not_misclassified_as_overflow() -> None:
+    # ProviderError(RATE_LIMIT) mentioning "too many tokens" must remain RATE_LIMIT and retry.
+    rate_client = _FakeAsyncOpenAI(
+        [
+            ProviderError("RATE_LIMIT", "Rate limit exceeded: too many tokens per minute", retryable=True),
+            _ScriptedStream(
+                [
+                    _chunk(content="Recovered after rate limit", finish_reason="stop"),
+                ]
+            ),
+        ]
+    )
+    rate_adapter = OpenAIAdapter(
+        settings=AgentConfig(_env_file=None, max_retries=1),
+        client=rate_client,
+        retry_base_delay_s=0.0,
+    )
+    events = [
+        ev async for ev in rate_adapter.stream(LLMRequest(messages=[UserMessage(content="hi")]))
+    ]
+    assert len(rate_client.completions.calls) == 2
+    assert any(isinstance(ev, TextDelta) and "Recovered" in ev.delta for ev in events)
+
+    # Unrelated multiline or "input is ..." BadRequests must remain BAD_REQUEST,
+    # while "Input is too long..." classifies as CONTEXT_LENGTH_EXCEEDED.
+    for non_overflow_msg in (
+        "Invalid input:\nparameter 'user' is too long (max 64 chars)",
+        "Invalid request: input is empty",
+    ):
+        bad_client = _FakeAsyncOpenAI(
+            [_bad_request_error(non_overflow_msg, body=None, status_code=400)]
+        )
+        bad_adapter = OpenAIAdapter(
+            settings=AgentConfig(_env_file=None, max_retries=1),
+            client=bad_client,
+            retry_base_delay_s=0.0,
+        )
+        with pytest.raises(ProviderError) as exc_info:
+            async for _ in bad_adapter.stream(LLMRequest(messages=[UserMessage(content="hi")])):
+                pass
+        assert exc_info.value.code == "BAD_REQUEST"
+
+    ok_ov_client = _FakeAsyncOpenAI(
+        [_bad_request_error("Input is too long for this model", body=None, status_code=400)]
+    )
+    ok_ov_adapter = OpenAIAdapter(
+        settings=AgentConfig(_env_file=None, max_retries=1),
+        client=ok_ov_client,
+        retry_base_delay_s=0.0,
+    )
+    with pytest.raises(ProviderError) as ov_exc:
+        async for _ in ok_ov_adapter.stream(LLMRequest(messages=[UserMessage(content="huge")])):
+            pass
+    assert ov_exc.value.code == "CONTEXT_LENGTH_EXCEEDED"

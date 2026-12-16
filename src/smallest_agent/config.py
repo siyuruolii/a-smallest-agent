@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from pydantic import Field
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -24,6 +24,19 @@ class AgentConfig(BaseSettings):
     tool_timeout_s: float = Field(default=30.0, gt=0)
     max_retries: int = Field(default=2, ge=0)
     max_tool_output_chars: int = Field(default=8000, ge=1)
+    context_window_tokens: int = Field(default=128000, ge=256)
+    compaction_trigger_ratio: float = Field(default=0.75, gt=0.0, lt=1.0)
+    compaction_low_watermark_ratio: float = Field(default=0.50, gt=0.0, lt=1.0)
+    compaction_protected_turns: int = Field(default=2, ge=1)
+    compaction_timeout_s: float = Field(default=45.0, gt=0)
+
+    @model_validator(mode="after")
+    def _validate_compaction_watermarks(self) -> AgentConfig:
+        if self.compaction_low_watermark_ratio >= self.compaction_trigger_ratio:
+            raise ValueError(
+                "compaction_low_watermark_ratio must be strictly less than compaction_trigger_ratio."
+            )
+        return self
 
 
 Settings = AgentConfig

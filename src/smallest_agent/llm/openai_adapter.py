@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import re
 from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
@@ -136,9 +137,88 @@ def _finalize_tool_calls(accumulators: dict[int, _ToolCallAccumulator]) -> list[
     return calls
 
 
+_CONTEXT_OVERFLOW_RE = re.compile(
+    r"context_length_exceeded"
+    r"|maximum context length"
+    r"|prompt is too long"
+    r"|too many tokens"
+    r"|exceeds the context window"
+    r"|exceed(?:s)?\s+(?:the\s+)?(?:context\s+limit|maximum\s+number\s+of\s+tokens)"
+    r"|longer than the maximum model length"
+    r"|input\s+(?:is\s+too long|(?:length|tokens?)\b[^\n.]{0,40}too long)",
+    re.IGNORECASE,
+)
+
+_NON_OVERFLOW_PROVIDER_CODES: frozenset[str] = frozenset(
+    {
+        "RATE_LIMIT",
+        "AUTHENTICATION_ERROR",
+        "PERMISSION_DENIED",
+        "TIMEOUT",
+        "CONNECTION_ERROR",
+        "SERVER_ERROR",
+    }
+)
+
+
+def _iter_exception_signals(exc: Exception) -> tuple[list[str], list[str]]:
+    """Collect candidate error codes and message strings from `exc` and its `body`."""
+    codes: list[str] = []
+    texts: list[str] = []
+
+    raw_code = getattr(exc, "code", None)
+    if isinstance(raw_code, str) and raw_code.strip():
+        codes.append(raw_code.strip())
+
+    raw_msg = getattr(exc, "message", None)
+    if isinstance(raw_msg, str) and raw_msg.strip():
+        texts.append(raw_msg.strip())
+
+    str_exc = str(exc).strip()
+    if str_exc:
+        texts.append(str_exc)
+
+    body = getattr(exc, "body", None)
+    if isinstance(body, Mapping):
+        body_code = body.get("code")
+        if isinstance(body_code, str) and body_code.strip():
+            codes.append(body_code.strip())
+        for key in ("message", "detail", "error_description"):
+            val = body.get(key)
+            if isinstance(val, str) and val.strip():
+                texts.append(val.strip())
+        nested_err = body.get("error")
+        if isinstance(nested_err, Mapping):
+            err_code = nested_err.get("code")
+            if isinstance(err_code, str) and err_code.strip():
+                codes.append(err_code.strip())
+            for key in ("message", "detail", "type"):
+                val = nested_err.get(key)
+                if isinstance(val, str) and val.strip():
+                    texts.append(val.strip())
+        elif isinstance(nested_err, str) and nested_err.strip():
+            texts.append(nested_err.strip())
+    elif isinstance(body, str) and body.strip():
+        texts.append(body.strip())
+
+    return codes, texts
+
+
+def _is_context_overflow_exception(exc: Exception) -> bool:
+    """Return True if an exception represents a model context-window overflow error."""
+    codes, texts = _iter_exception_signals(exc)
+    if any(code.lower() == "context_length_exceeded" for code in codes):
+        return True
+    return any(_CONTEXT_OVERFLOW_RE.search(text) for text in texts)
+
+
 def _classify_exception(exc: Exception) -> tuple[str, str, bool]:
     """Return `(error_code, message, retryable_pre_stream)` for transport exceptions."""
     if isinstance(exc, ProviderError):
+        if exc.code.upper() not in _NON_OVERFLOW_PROVIDER_CODES and _is_context_overflow_exception(
+            exc
+        ):
+            return "CONTEXT_LENGTH_EXCEEDED", exc.message, False
         return exc.code, exc.message, exc.retryable
     if isinstance(exc, (openai.APITimeoutError, TimeoutError)):
         msg = str(exc) or "LLM request timed out."
@@ -154,18 +234,27 @@ def _classify_exception(exc: Exception) -> tuple[str, str, bool]:
     if isinstance(exc, openai.PermissionDeniedError):
         return "PERMISSION_DENIED", str(exc) or "Permission denied.", False
     if isinstance(exc, openai.BadRequestError):
-        return "BAD_REQUEST", str(exc) or "Invalid request.", False
+        msg = str(exc) or "Invalid request."
+        if _is_context_overflow_exception(exc):
+            return "CONTEXT_LENGTH_EXCEEDED", msg, False
+        return "BAD_REQUEST", msg, False
     if isinstance(exc, openai.NotFoundError):
         return "NOT_FOUND", str(exc) or "Model or endpoint not found.", False
     if isinstance(exc, openai.UnprocessableEntityError):
-        return "UNPROCESSABLE_ENTITY", str(exc) or "Unprocessable entity.", False
+        msg = str(exc) or "Unprocessable entity."
+        if _is_context_overflow_exception(exc):
+            return "CONTEXT_LENGTH_EXCEEDED", msg, False
+        return "UNPROCESSABLE_ENTITY", msg, False
     if isinstance(exc, openai.APIStatusError):
         status = getattr(exc, "status_code", 0) or 0
+        msg = str(exc) or f"Provider returned HTTP {status}."
+        if status in (400, 413, 422) and _is_context_overflow_exception(exc):
+            return "CONTEXT_LENGTH_EXCEEDED", msg, False
         if status == 429:
             return "RATE_LIMIT", str(exc) or "Rate limit exceeded (429).", True
         if status >= 500:
             return "SERVER_ERROR", str(exc) or f"Upstream server error ({status}).", True
-        return f"HTTP_{status}", str(exc) or f"Provider returned HTTP {status}.", False
+        return f"HTTP_{status}", msg, False
     if isinstance(exc, (ConnectionError, OSError)):
         return "CONNECTION_ERROR", str(exc) or "Network connection error.", True
     if isinstance(exc, openai.OpenAIError):
@@ -245,7 +334,7 @@ class OpenAIAdapter:
 
         for msg in req.messages:
             if isinstance(msg, UserMessage):
-                wire.append({"role": "user", "content": msg.content})
+                wire.append({"role": "user", "content": msg.to_llm_content()})
             elif isinstance(msg, AssistantMessage):
                 entry: dict[str, Any] = {
                     "role": "assistant",
