@@ -265,6 +265,52 @@ async def test_read_docs_pagination_metadata_traversal_and_missing_hints(tmp_pat
     assert "docs/" in hint
 
 
+async def test_read_docs_reads_real_repo_readme_as_utf8() -> None:
+    repo_root = Path(__file__).resolve().parent.parent
+    readme_bytes = (repo_root / "README.md").read_bytes()
+    assert not readme_bytes.startswith((b"\xff\xfe", b"\xfe\xff", b"\xef\xbb\xbf"))
+
+    tool = ReadDocsTool()
+    ctx = ToolContext(session_id="s1", cwd=repo_root)
+    result = await tool.execute(ReadDocsArgs(path="README.md", start_line=1, max_lines=20), ctx)
+    assert result.metadata["doc_path"] == "README.md"
+    assert "a-smallest-agent" in result.output
+
+
+async def test_read_docs_blocks_sensitive_env_and_ignored_dirs_but_allows_env_example(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / ".env").write_text("OPENAI_API_KEY=sk-secret\n", encoding="utf-8")
+    (tmp_path / ".env.local").write_text("OPENAI_API_KEY=sk-local\n", encoding="utf-8")
+    (tmp_path / ".env.example").write_text("OPENAI_API_KEY=sk-placeholder\n", encoding="utf-8")
+    (tmp_path / ".git").mkdir()
+    (tmp_path / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    (tmp_path / ".venv").mkdir()
+    (tmp_path / ".venv" / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+    (tmp_path / ".smallest-agent" / "sessions" / "s1").mkdir(parents=True)
+    (tmp_path / ".smallest-agent" / "sessions" / "s1" / "todos.json").write_text(
+        "{}", encoding="utf-8"
+    )
+
+    tool = ReadDocsTool()
+    ctx = ToolContext(session_id="s1", cwd=tmp_path)
+
+    for blocked in (
+        ".env",
+        ".env.local",
+        ".git/HEAD",
+        ".venv/pyvenv.cfg",
+        ".smallest-agent/sessions/s1/todos.json",
+    ):
+        with pytest.raises(ToolExecutionError) as exc_info:
+            await tool.execute(ReadDocsArgs(path=blocked), ctx)
+        assert exc_info.value.code == "ACCESS_DENIED", f"Expected ACCESS_DENIED for {blocked}"
+
+    allowed = await tool.execute(ReadDocsArgs(path=".env.example"), ctx)
+    assert allowed.metadata["doc_path"] == ".env.example"
+    assert "sk-placeholder" in allowed.output
+
+
 async def test_todo_crud_lifecycle_and_session_isolation(tmp_path: Path) -> None:
     add_tool = TodoAddTool()
     list_tool = TodoListTool()
@@ -341,6 +387,17 @@ async def test_todo_concurrent_adds_are_serialized_without_lost_updates(tmp_path
     listed = await list_tool.execute(TodoListArgs(status="all"), ctx)
     assert listed.metadata["count"] == total
     assert set(listed.metadata["todo_ids"]) == set(created_ids)
+
+
+@pytest.mark.parametrize("bad_session_id", ["", "   ", ".", "..", "a/b", "a\\b", "a\x00b", " s1 "])
+async def test_todo_add_rejects_invalid_session_ids(
+    tmp_path: Path, bad_session_id: str
+) -> None:
+    add_tool = TodoAddTool()
+    ctx = ToolContext(session_id=bad_session_id, cwd=tmp_path)
+    with pytest.raises(ToolExecutionError) as exc_info:
+        await add_tool.execute(TodoAddArgs(title="Invalid session test"), ctx)
+    assert exc_info.value.code == "INVALID_ARGUMENTS"
 
 
 def test_slice3_tool_modules_respect_one_way_dependencies() -> None:

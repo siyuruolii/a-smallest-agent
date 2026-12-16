@@ -62,8 +62,8 @@
 
 ---
 
-## 4. 校验状态（截至 Slice 7）
+## 4. 校验状态（全量离线校验）
 
-- **离线自动化测试（`uv run pytest -v`）**：80 项离线用例全部通过，[`tests/test_live_smoke.py`](../tests/test_live_smoke.py) 在默认运行（未传入 `-m live`）时自动跳过，实际输出 `80 passed, 1 skipped`。
-- **真机冒烟测试（`uv run pytest -m live -v`）**：在配置有效 API 凭证环境下显式启用 `-m live` 运行通过，实际输出 `1 passed, 80 deselected`（未配置有效密钥时自动跳过）。
-- **模块范围说明**：Slice 7 交付范围覆盖 `.env.example`、[`tests/test_live_smoke.py`](../tests/test_live_smoke.py)、[`README.md`](../README.md) 与本记录；`ui/`（CLI 与 Textual TUI）在独立并行切片中推进。
+- **离线自动化测试（`uv run pytest -v`）**：96 项离线用例全部通过，[`tests/test_live_smoke.py`](../tests/test_live_smoke.py) 在默认运行（未传入 `-m live`）时自动跳过，实际输出 `96 passed, 1 skipped`。
+- **真机冒烟测试（`uv run pytest -m live -v`）**：需显式启用 `-m live` 并配置有效 API 凭证（Slice 7 实测输出 `1 passed, 80 deselected`，未配置有效密钥时自动跳过）。
+- **模块范围说明**：覆盖 `.env.example`、[`tests/test_live_smoke.py`](../tests/test_live_smoke.py)、[`README.md`](../README.md)、`ui/`（CLI 与 Textual TUI）及 `tools/todo.py` / `tools/read_docs.py` 安全边界加固与本记录。

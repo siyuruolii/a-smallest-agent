@@ -25,6 +25,21 @@ _IGNORED_DIRS: frozenset[str] = frozenset(
         ".pytest_cache",
     }
 )
+_ALLOWED_ENV_FILES: frozenset[str] = frozenset({".env.example"})
+
+
+def _is_sensitive_env_name(name: str) -> bool:
+    lowered = name.lower()
+    if lowered in _ALLOWED_ENV_FILES:
+        return False
+    return lowered == ".env" or lowered.startswith(".env.")
+
+
+def _is_blocked_relative_path(rel_path: Path) -> bool:
+    for part in rel_path.parts:
+        if part.lower() in _IGNORED_DIRS or _is_sensitive_env_name(part):
+            return True
+    return False
 
 
 def _resolve_within_cwd(cwd: Path, raw_path: str, *, deny_hint: str) -> tuple[Path, Path]:
@@ -132,6 +147,8 @@ class ListDocsTool(AgentTool[ListDocsArgs]):
             dirnames[:] = kept_dirs
 
             for fname in sorted(filenames):
+                if _is_sensitive_env_name(fname):
+                    continue
                 fpath = current_dir / fname
                 try:
                     resolved_file = fpath.resolve()
@@ -190,7 +207,7 @@ class ReadDocsTool(AgentTool[ReadDocsArgs]):
             "Reading files outside the workspace or fetching general web knowledge (use search).",
         ],
         boundaries=[
-            "Confined strictly to ctx.cwd (rejects '..', outside absolute paths, and escaping symlinks with ACCESS_DENIED).",
+            "Confined strictly to ctx.cwd (rejects '..', outside absolute paths, escaping symlinks, and .env/.git/.venv/.smallest-agent paths with ACCESS_DENIED; .env.example is allowed).",
             "Paginated by start_line (>= 1) and max_lines (1..300); missing files fail with NOT_FOUND.",
         ],
         examples=[
@@ -205,6 +222,14 @@ class ReadDocsTool(AgentTool[ReadDocsArgs]):
             args.path,
             deny_hint="Pass a relative path inside the workspace. Call list_docs to discover valid file paths.",
         )
+        rel_obj = target_file.relative_to(root)
+        rel_path = rel_obj.as_posix()
+        if _is_blocked_relative_path(rel_obj):
+            raise ToolExecutionError(
+                "ACCESS_DENIED",
+                f"Access denied: '{rel_path}' is inside an ignored or sensitive path.",
+                hint="Call list_docs to inspect readable workspace files (only .env.example is readable among .env* files).",
+            )
         if not target_file.exists():
             raise ToolExecutionError(
                 "NOT_FOUND",
@@ -221,7 +246,6 @@ class ReadDocsTool(AgentTool[ReadDocsArgs]):
                 hint=f"Call list_docs with subdir={args.path!r} to list files inside it.",
             )
 
-        rel_path = target_file.relative_to(root).as_posix()
         try:
             content = target_file.read_text(encoding="utf-8")
         except UnicodeDecodeError as exc:

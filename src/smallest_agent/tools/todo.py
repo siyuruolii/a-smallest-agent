@@ -54,16 +54,26 @@ def _get_path_lock(path: Path) -> asyncio.Lock:
 
 
 def _todos_file_path(ctx: ToolContext) -> Path:
-    session_id = ctx.session_id.strip()
-    if not session_id or "/" in session_id or "\\" in session_id or ".." in session_id:
+    raw_session_id = ctx.session_id
+    session_id = raw_session_id.strip()
+    if (
+        not session_id
+        or session_id != raw_session_id
+        or session_id in (".", "..")
+        or "/" in session_id
+        or "\\" in session_id
+        or ".." in session_id
+        or "\x00" in session_id
+    ):
         raise ToolExecutionError(
-            "ACCESS_DENIED",
+            "INVALID_ARGUMENTS",
             f"Invalid session_id '{ctx.session_id}' for todo storage.",
             hint="Use a valid alphanumeric or slug session_id without path separators.",
         )
     sessions_root = (ctx.cwd / ".smallest-agent" / "sessions").resolve()
-    target = (sessions_root / session_id / "todos.json").resolve()
-    if not target.is_relative_to(sessions_root):
+    session_dir = (sessions_root / session_id).resolve()
+    target = (session_dir / "todos.json").resolve()
+    if not target.is_relative_to(sessions_root) or session_dir.parent != sessions_root:
         raise ToolExecutionError(
             "ACCESS_DENIED",
             f"Session path for '{session_id}' escapes session storage root.",
