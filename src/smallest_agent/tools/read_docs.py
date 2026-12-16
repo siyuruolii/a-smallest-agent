@@ -297,7 +297,7 @@ class ReadDocsArgs(ToolArgs):
     path: str = Field(
         ...,
         min_length=1,
-        description="Relative path to a workspace text/markdown file, e.g. 'README.md' or 'docs/design/tools.md'.",
+        description="Relative path to a workspace text/markdown file, e.g. 'README.md' or 'docs/tools.md'.",
     )
     start_line: int = Field(
         default=1,
@@ -345,7 +345,7 @@ class ReadDocsTool(AgentTool[ReadDocsArgs]):
         ],
         examples=[
             ("Read top of README.md", {"path": "README.md", "start_line": 1, "max_lines": 120}),
-            ("Continue reading with cursor", {"path": "docs/design/tools.md", "cursor": "43:0", "max_chars": 6000}),
+            ("Continue reading with cursor", {"path": "docs/tools.md", "cursor": "43:0", "max_chars": 6000}),
         ],
     )
 

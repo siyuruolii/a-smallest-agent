@@ -556,26 +556,45 @@ def _extract_imports(file_path: Path) -> list[str]:
 
 
 def test_slice5_one_way_dependency_boundaries() -> None:
-    import smallest_agent.harness as harness_mod
-    import smallest_agent.runtime.tracer as tracer_mod
-    import smallest_agent.session.store as store_mod
+    pkg_root = Path(__file__).resolve().parents[1] / "src" / "smallest_agent"
+    session_dir = pkg_root / "session"
+    runtime_dir = pkg_root / "runtime"
 
-    for imp in _extract_imports(Path(store_mod.__file__)):
-        assert not imp.startswith("smallest_agent.llm")
-        assert not imp.startswith("smallest_agent.tools")
-        assert not imp.startswith("smallest_agent.runtime")
-        assert not imp.startswith("smallest_agent.harness")
-        assert not imp.startswith("smallest_agent.ui")
+    session_forbidden = (
+        "smallest_agent.llm",
+        "smallest_agent.tools",
+        "smallest_agent.runtime",
+        "smallest_agent.harness",
+        "smallest_agent.turn_stream",
+        "smallest_agent.ui",
+    )
+    for py_file in sorted(session_dir.glob("*.py")):
+        for imp in _extract_imports(py_file):
+            assert not imp.startswith(session_forbidden), (
+                f"{py_file.name} must not import {imp}"
+            )
 
-    for imp in _extract_imports(Path(tracer_mod.__file__)):
-        assert not imp.startswith("smallest_agent.llm")
-        assert not imp.startswith("smallest_agent.tools")
-        assert not imp.startswith("smallest_agent.session")
-        assert not imp.startswith("smallest_agent.harness")
-        assert not imp.startswith("smallest_agent.ui")
+    runtime_forbidden = (
+        "smallest_agent.session",
+        "smallest_agent.harness",
+        "smallest_agent.turn_stream",
+        "smallest_agent.ui",
+    )
+    for py_file in sorted(runtime_dir.glob("*.py")):
+        for imp in _extract_imports(py_file):
+            assert not imp.startswith(runtime_forbidden), (
+                f"{py_file.name} must not import {imp}"
+            )
+            if py_file.name == "tracer.py":
+                assert not imp.startswith(("smallest_agent.llm", "smallest_agent.tools")), (
+                    f"tracer.py must not import {imp}"
+                )
 
-    for imp in _extract_imports(Path(harness_mod.__file__)):
-        assert not imp.startswith("smallest_agent.ui")
+    for module_name in ("harness.py", "turn_stream.py"):
+        for imp in _extract_imports(pkg_root / module_name):
+            assert not imp.startswith("smallest_agent.ui"), (
+                f"{module_name} must not import {imp}"
+            )
 
 
 def test_harness_accepts_config_overrides_and_reads_empty_traces(tmp_path: Path) -> None:
@@ -903,12 +922,14 @@ def test_corrupted_todos_json_degrades_gracefully_and_no_private_context_imports
     assert store.load_todos_snapshot("s_corrupt_bytes") == []
     assert store.load_session_state("s_corrupt_bytes").todos == []
 
-    # Verify harness.py never imports private (`_`-prefixed) symbols from session.context.
-    harness_path = Path(__file__).resolve().parents[1] / "src" / "smallest_agent" / "harness.py"
-    tree = ast.parse(harness_path.read_text(encoding="utf-8"), filename=str(harness_path))
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom) and node.module == "smallest_agent.session.context":
-            for alias in node.names:
-                assert not alias.name.startswith("_"), (
-                    f"harness.py must not import private symbol {alias.name} from session.context"
-                )
+    # Verify harness.py and turn_stream.py never import private (`_`-prefixed) symbols from session.context.
+    pkg_root = Path(__file__).resolve().parents[1] / "src" / "smallest_agent"
+    for module_name in ("harness.py", "turn_stream.py"):
+        mod_path = pkg_root / module_name
+        tree = ast.parse(mod_path.read_text(encoding="utf-8"), filename=str(mod_path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.module == "smallest_agent.session.context":
+                for alias in node.names:
+                    assert not alias.name.startswith("_"), (
+                        f"{module_name} must not import private symbol {alias.name} from session.context"
+                    )

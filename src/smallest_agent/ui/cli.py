@@ -35,6 +35,7 @@ from smallest_agent.ui._demo import create_demo_adapter
 from smallest_agent.ui.errors import (
     error_info_from_exception,
     format_compaction_entry_chat_divider,
+    format_tool_end_line,
     format_user_error,
 )
 
@@ -71,23 +72,6 @@ def _make_stream_writer(stream: TextIO) -> OutputWriter:
 
 async def _default_input_reader(prompt: str) -> str:
     return await asyncio.to_thread(input, prompt)
-
-
-def _format_tool_end(event: ToolEndEvent) -> str:
-    if event.skipped:
-        status = "skipped"
-        detail = event.result.error or "skipped"
-    elif event.result.interrupted:
-        status = "interrupted"
-        detail = event.result.error or "用户中断"
-    elif event.result.ok:
-        status = "ok"
-        preview = event.result.output.replace("\n", " ").strip()
-        detail = preview if len(preview) <= 160 else f"{preview[:157]}..."
-    else:
-        status = "error"
-        detail = event.result.error or event.result.error_code or "failed"
-    return f"[tool:end] {event.call.name} [{status}] ({event.duration_ms}ms): {detail}\n"
 
 
 @contextmanager
@@ -199,7 +183,7 @@ class _TurnPrinter:
 
         if isinstance(event, ToolEndEvent):
             self._close_open_streams()
-            self._write(_format_tool_end(event))
+            self._write(f"{format_tool_end_line(event)}\n")
             return
 
         if isinstance(event, ContextCompactedEvent):
