@@ -1,0 +1,151 @@
+"""Append-only multi-session JSONL persistence and type-filtered query helpers."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from pathlib import Path
+
+from pydantic import TypeAdapter
+
+from smallest_agent.types import (
+    CompactionEntry,
+    Message,
+    MessageEntry,
+    SessionEntry,
+    SessionHeaderEntry,
+    new_id,
+    validate_protocol_sequence,
+)
+
+_SESSION_ENTRY_ADAPTER: TypeAdapter[SessionEntry] = TypeAdapter(SessionEntry)
+
+
+def _validate_session_id(session_id: str) -> str:
+    stripped = session_id.strip()
+    if (
+        not stripped
+        or stripped != session_id
+        or stripped in (".", "..")
+        or "/" in stripped
+        or "\\" in stripped
+        or ".." in stripped
+    ):
+        raise ValueError(f"Invalid session_id '{session_id}' for session storage.")
+    return stripped
+
+
+class SessionStore:
+    """Append-only per-session `session.jsonl` store anchored under `cwd`."""
+
+    def __init__(self, cwd: Path) -> None:
+        self.cwd = Path(cwd).resolve()
+        self.sessions_root = (self.cwd / ".smallest-agent" / "sessions").resolve()
+
+    def session_path(self, session_id: str) -> Path:
+        """Return the resolved `session.jsonl` path for `session_id`."""
+        valid_id = _validate_session_id(session_id)
+        session_dir = (self.sessions_root / valid_id).resolve()
+        target = (session_dir / "session.jsonl").resolve()
+        if not target.is_relative_to(self.sessions_root) or session_dir.parent != self.sessions_root:
+            raise ValueError(f"Session path for '{session_id}' escapes session storage root.")
+        return target
+
+    def session_exists(self, session_id: str) -> bool:
+        """Return True if `session.jsonl` already exists and is non-empty."""
+        path = self.session_path(session_id)
+        return path.exists() and path.stat().st_size > 0
+
+    def create_session(self, title: str = "", session_id: str | None = None) -> SessionHeaderEntry:
+        """Create a new session with an initial `SessionHeaderEntry`."""
+        sid = new_id() if session_id is None else _validate_session_id(session_id)
+        if self.session_exists(sid):
+            raise FileExistsError(f"Session '{sid}' already exists.")
+        header = SessionHeaderEntry(session_id=sid, title=title)
+        self.append_entry(sid, header)
+        return header
+
+    def ensure_session(self, session_id: str, title: str = "") -> SessionHeaderEntry:
+        """Return the existing `SessionHeaderEntry`, or initialize the session if missing."""
+        sid = _validate_session_id(session_id)
+        if self.session_exists(sid):
+            for entry in self.load_entries(sid):
+                if isinstance(entry, SessionHeaderEntry):
+                    return entry
+        header = SessionHeaderEntry(session_id=sid, title=title)
+        self.append_entry(sid, header)
+        return header
+
+    def list_sessions(self) -> list[SessionHeaderEntry]:
+        """List all persisted sessions sorted from newest to oldest."""
+        if not self.sessions_root.exists():
+            return []
+        headers: list[SessionHeaderEntry] = []
+        for child in self.sessions_root.iterdir():
+            if not child.is_dir():
+                continue
+            session_file = child / "session.jsonl"
+            if not session_file.exists():
+                continue
+            for entry in self._read_entries_file(session_file):
+                if isinstance(entry, SessionHeaderEntry):
+                    headers.append(entry)
+                    break
+        headers.sort(key=lambda h: (h.created_at, h.session_id), reverse=True)
+        return headers
+
+    def _read_entries_file(self, path: Path) -> list[SessionEntry]:
+        entries: list[SessionEntry] = []
+        with path.open("r", encoding="utf-8") as f:
+            for line in f:
+                raw = line.strip()
+                if not raw:
+                    continue
+                entries.append(_SESSION_ENTRY_ADAPTER.validate_json(raw))
+        return entries
+
+    def load_entries(self, session_id: str) -> list[SessionEntry]:
+        """Load all `SessionEntry` records for `session_id` in append order."""
+        path = self.session_path(session_id)
+        if not path.exists():
+            return []
+        return self._read_entries_file(path)
+
+    def append_entry(self, session_id: str, entry: SessionEntry) -> None:
+        """Append a single `SessionEntry` to `session.jsonl` and flush immediately."""
+        self.append_entries(session_id, [entry])
+
+    def append_entries(self, session_id: str, entries: Sequence[SessionEntry]) -> None:
+        """Atomically append a batch of `SessionEntry` records and flush immediately."""
+        if not entries:
+            return
+        path = self.session_path(session_id)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = "".join(entry.model_dump_json() + "\n" for entry in entries)
+        with path.open("a", encoding="utf-8") as f:
+            f.write(payload)
+            f.flush()
+
+    def get_chat_history(
+        self,
+        session_id: str,
+        *,
+        include_compaction: bool = False,
+    ) -> list[MessageEntry | CompactionEntry]:
+        """Return UI-safe chat history (`user` / `assistant` messages and optional compaction markers)."""
+        items: list[MessageEntry | CompactionEntry] = []
+        for entry in self.load_entries(session_id):
+            if isinstance(entry, MessageEntry) and entry.message.role in ("user", "assistant"):
+                items.append(entry)
+            elif include_compaction and isinstance(entry, CompactionEntry):
+                items.append(entry)
+        return items
+
+    def rebuild_messages(self, session_id: str) -> list[Message]:
+        """Reconstruct a protocol-validated `Message` sequence from persisted `MessageEntry` records."""
+        messages: list[Message] = [
+            entry.message
+            for entry in self.load_entries(session_id)
+            if isinstance(entry, MessageEntry)
+        ]
+        validate_protocol_sequence(messages)
+        return messages
