@@ -7,6 +7,7 @@ from smallest_agent.types import (
     ContextCompactedEvent,
     ErrorInfo,
     ProtocolValidationError,
+    ToolEndEvent,
 )
 
 _ERROR_EXPLANATIONS: dict[str, str] = {
@@ -128,3 +129,30 @@ def format_compaction_entry_chat_divider(entry: CompactionEntry) -> str:
         tokens_after=entry.tokens_after,
         fallback_reason=entry.fallback_reason,
     )
+
+
+def format_tool_end_line(
+    event: ToolEndEvent,
+    *,
+    max_preview_chars: int = 160,
+) -> str:
+    """Format a concise single-line summary for `ToolEndEvent` without trailing newline."""
+    if event.skipped:
+        status = "skipped"
+        detail = event.result.error or "skipped"
+    elif event.result.interrupted:
+        status = "interrupted"
+        detail = event.result.error or "用户中断"
+    elif event.result.ok:
+        status = "ok"
+        preview = event.result.output.replace("\n", " ").strip()
+        if max_preview_chars < 4:
+            detail = preview[: max(0, max_preview_chars)]
+        elif len(preview) <= max_preview_chars:
+            detail = preview
+        else:
+            detail = f"{preview[: max_preview_chars - 3]}..."
+    else:
+        status = "error"
+        detail = event.result.error or event.result.error_code or "failed"
+    return f"[tool:end] {event.call.name} [{status}] ({event.duration_ms}ms): {detail}"

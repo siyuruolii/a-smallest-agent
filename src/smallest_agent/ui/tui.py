@@ -13,17 +13,13 @@ from textual import on, work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
-from textual.widgets import Button, Footer, Header, Input, Label, ListItem, ListView, RichLog, Static
+from textual.widgets import Button, Footer, Header, Input, ListView, RichLog, Static
 
 from smallest_agent.config import load_config
 from smallest_agent.harness import AgentHarness, TurnStream
 from smallest_agent.types import (
     AssistantEndEvent,
-    AssistantMessage,
-    CompactionEntry,
     ContextCompactedEvent,
-    ErrorInfo,
-    MessageEntry,
     SessionStateSummary,
     StepStartEvent,
     TextDeltaEvent,
@@ -32,58 +28,23 @@ from smallest_agent.types import (
     ToolStartEvent,
     TurnEndEvent,
     TurnStartEvent,
-    UserMessage,
 )
 from smallest_agent.ui._demo import create_demo_adapter
 from smallest_agent.ui.errors import (
     error_info_from_exception,
     format_compaction_chat_divider,
-    format_compaction_entry_chat_divider,
     format_compaction_inspector_line,
+    format_tool_end_line,
     format_user_error,
 )
+from smallest_agent.ui.tui_views import (
+    SessionListItem,
+    format_ctx_pct,
+    populate_session_view,
+    write_active_compaction_to_inspector,
+)
 
-
-class SessionListItem(ListItem):
-    """ListView item representing a persisted agent session."""
-
-    def __init__(self, session_id: str, label_text: str) -> None:
-        super().__init__(Label(label_text, markup=False))
-        self.session_id = session_id
-
-
-def _write_active_compaction_to_inspector(inspector_log: RichLog, comp: CompactionEntry) -> None:
-    inspector_log.write(
-        f"[compaction:active] mode={comp.mode} trigger={comp.trigger} "
-        f"rev={comp.revision} turns={comp.compacted_turns} "
-        f"tokens={comp.tokens_before}->{comp.tokens_after}"
-    )
-    if comp.summary.strip():
-        inspector_log.write(comp.summary.strip())
-    facts_block = comp.deterministic_facts.render()
-    if facts_block:
-        inspector_log.write(facts_block)
-
-
-def _format_ctx_pct(usage_ratio: float) -> int:
-    return max(0, round(usage_ratio * 100))
-
-
-def _format_tool_end_line(event: ToolEndEvent) -> str:
-    if event.skipped:
-        status = "skipped"
-        detail = event.result.error or "skipped"
-    elif event.result.interrupted:
-        status = "interrupted"
-        detail = event.result.error or "用户中断"
-    elif event.result.ok:
-        status = "ok"
-        preview = event.result.output.replace("\n", " ").strip()
-        detail = preview if len(preview) <= 140 else f"{preview[:137]}..."
-    else:
-        status = "error"
-        detail = event.result.error or event.result.error_code or "failed"
-    return f"[tool:end] {event.call.name} [{status}] ({event.duration_ms}ms): {detail}"
+__all__ = ["SessionListItem", "SmallestAgentApp", "main"]
 
 
 class SmallestAgentApp(App[None]):
@@ -260,7 +221,7 @@ class SmallestAgentApp(App[None]):
         state: SessionStateSummary | None = None,
     ) -> SessionStateSummary:
         resolved = state if state is not None else self.harness.get_session_state(session_id)
-        pct = _format_ctx_pct(resolved.usage_ratio)
+        pct = format_ctx_pct(resolved.usage_ratio)
         self.query_one("#status-bar", Static).update(
             f"Session: {session_id[:8]} | Ctx: {pct}% "
             f"({resolved.estimated_tokens}/{resolved.context_window_tokens}) | "
@@ -279,91 +240,13 @@ class SmallestAgentApp(App[None]):
         inspector_thought.update("")
         inspector_log.clear()
 
-        state = self.harness.get_session_state(session_id)
-        traces = self.harness.read_traces(session_id)
-
-        turn_start_users: dict[str, UserMessage] = {}
-        failed_turns: list[tuple[UserMessage | None, ErrorInfo]] = []
-        for rec in traces:
-            ev = rec.event
-            if isinstance(ev, TurnStartEvent):
-                turn_start_users[ev.turn_id] = ev.user_message
-            elif isinstance(ev, TurnEndEvent):
-                err = ev.error or ev.result.error
-                if err is not None:
-                    failed_turns.append((turn_start_users.get(ev.turn_id), err))
-
-        pending_error: ErrorInfo | None = None
-        for entry in self.harness.get_chat_history(session_id, include_compaction=True):
-            if isinstance(entry, CompactionEntry):
-                if pending_error is not None and entry.trigger != "context_overflow":
-                    chat_log.write(f"[Error] {format_user_error(pending_error)}")
-                    pending_error = None
-                chat_log.write(format_compaction_entry_chat_divider(entry))
-                continue
-            if not isinstance(entry, MessageEntry):
-                continue
-            msg = entry.message
-            if isinstance(msg, UserMessage):
-                if pending_error is not None:
-                    chat_log.write(f"[Error] {format_user_error(pending_error)}")
-                    pending_error = None
-                chat_log.write(f"User: {msg.content}")
-                match_idx = next(
-                    (
-                        idx
-                        for idx, (start_user, _err) in enumerate(failed_turns)
-                        if start_user is not None and start_user == msg
-                    ),
-                    None,
-                )
-                if match_idx is not None:
-                    _, pending_error = failed_turns.pop(match_idx)
-            elif isinstance(msg, AssistantMessage):
-                if not msg.content and not msg.interrupted:
-                    continue
-                suffix = " [interrupted]" if msg.interrupted else ""
-                chat_log.write(f"Assistant: {msg.content}{suffix}")
-
-        if pending_error is not None:
-            chat_log.write(f"[Error] {format_user_error(pending_error)}")
-        for _start_user, err in failed_turns:
-            chat_log.write(f"[Error] {format_user_error(err)}")
-
+        state = populate_session_view(
+            self.harness,
+            session_id,
+            chat_log=chat_log,
+            inspector_log=inspector_log,
+        )
         self._update_inspector_summary(session_id, state=state)
-
-        if state.active_compaction is not None:
-            _write_active_compaction_to_inspector(inspector_log, state.active_compaction)
-
-        for todo in state.todos:
-            tid = str(todo.get("id") or "?")
-            status = str(todo.get("status") or "open")
-            title = str(todo.get("title") or "")
-            inspector_log.write(f"[todo] [{status}] {tid}: {title}")
-
-        for mem in state.memories:
-            inspector_log.write(f"[memory] {mem.content} (source={mem.source})")
-
-        for rec in traces:
-            ev = rec.event
-            if isinstance(ev, TurnStartEvent) and ev.recalled_memories:
-                inspector_log.write(
-                    f"[memory:recalled] {len(ev.recalled_memories)} item(s)"
-                )
-            elif isinstance(ev, AssistantEndEvent) and ev.thought:
-                inspector_log.write(f"[thought] {ev.thought}")
-            elif isinstance(ev, ToolStartEvent):
-                args_repr = ev.call.raw_arguments or str(ev.call.arguments or {})
-                inspector_log.write(f"[tool:start] {ev.call.name}({args_repr})")
-            elif isinstance(ev, ToolEndEvent):
-                inspector_log.write(_format_tool_end_line(ev))
-            elif isinstance(ev, ContextCompactedEvent):
-                inspector_log.write(format_compaction_inspector_line(ev))
-            elif isinstance(ev, TurnEndEvent):
-                err = ev.error or ev.result.error
-                if err is not None:
-                    inspector_log.write(f"[error] code={err.code} message={err.message}")
-
         running_tag = "Running" if session_id in self._active_streams else "Ready"
         self._render_status_bar(session_id, running_tag, state=state)
 
@@ -374,7 +257,7 @@ class SmallestAgentApp(App[None]):
         state: SessionStateSummary | None = None,
     ) -> SessionStateSummary:
         resolved = state if state is not None else self.harness.get_session_state(session_id)
-        pct = _format_ctx_pct(resolved.usage_ratio)
+        pct = format_ctx_pct(resolved.usage_ratio)
         open_todos = sum(1 for item in resolved.todos if item.get("status") == "open")
         self.query_one("#inspector-summary", Static).update(
             f"Ctx: {pct}% | Compactions: {resolved.compaction_count} | "
@@ -535,14 +418,14 @@ class SmallestAgentApp(App[None]):
                         inspector_log.write(f"[tool:start] {event.call.name}({args_repr})")
                 elif isinstance(event, ToolEndEvent):
                     if is_visible:
-                        inspector_log.write(_format_tool_end_line(event))
+                        inspector_log.write(format_tool_end_line(event, max_preview_chars=140))
                 elif isinstance(event, ContextCompactedEvent):
                     if is_visible:
                         state = self.harness.get_session_state(session_id)
                         chat_log.write(format_compaction_chat_divider(event))
                         inspector_log.write(format_compaction_inspector_line(event))
                         if state.active_compaction is not None:
-                            _write_active_compaction_to_inspector(
+                            write_active_compaction_to_inspector(
                                 inspector_log, state.active_compaction
                             )
                         self._render_status_bar(session_id, "Running (compacted)", state=state)
