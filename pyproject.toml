@@ -15,6 +15,10 @@ dependencies = [
     "textual>=1",
 ]
 
+[project.scripts]
+smallest-agent = "smallest_agent.ui.cli:main"
+smallest-agent-tui = "smallest_agent.ui.tui:main"
+
 [dependency-groups]
 dev = [
     "pytest>=8",
