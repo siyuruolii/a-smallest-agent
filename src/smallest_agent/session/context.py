@@ -808,6 +808,146 @@ class WindowContextBuilder:
             compaction_event=None,
         )
 
+    def rebuild_active_window(
+        self,
+        session_id: str,
+        *,
+        base_system_prompt: str,
+        store: SessionStore,
+    ) -> tuple[str, list[Message]]:
+        """Reconstruct frozen system prompt and protocol-valid active history from `store`."""
+        entries = store.load_entries(session_id)
+        frozen_system_prompt = _resolve_frozen_system_prompt(entries, base_system_prompt)
+        latest_compaction, _, active_entries = _slice_active_after_compaction(entries)
+        history: list[Message] = [entry.message for entry in active_entries]
+        compaction_block = latest_compaction.render_block() if latest_compaction is not None else ""
+        history, _ = _merge_compaction_onto_first_user(history, compaction_block)
+        validate_protocol_sequence(history)
+        return frozen_system_prompt, history
+
+    async def _run_structured_compaction_candidate(
+        self,
+        *,
+        frozen_system_prompt: str,
+        tools: Sequence[ToolDefinition],
+        model: str | None,
+        runner: CompactionRunner | None,
+        prior_block: str,
+        prior_facts: DeterministicFacts,
+        current_todos: Sequence[Mapping[str, Any]],
+        revision: int,
+        has_prior_summary: bool,
+        tokens_before: int,
+        token_limit: int,
+        compacted_turns: Sequence[_AtomicTurn],
+        kept_messages: Sequence[Message],
+        first_kept_entry_id: str,
+        trigger: Literal["threshold", "context_overflow"],
+        turn_id: str,
+        step: int,
+    ) -> tuple[CompactionOutcome | None, str | None, bool]:
+        """Run one structured compaction candidate; return `(outcome, failure_reason, can_shrink_kept)`."""
+        compacted_entries = [e for t in compacted_turns for e in t.raw_entries]
+        facts = extract_deterministic_facts(prior_facts, compacted_entries, current_todos)
+
+        compacted_wire_messages = [m for t in compacted_turns for m in t.messages]
+        if prior_block:
+            compacted_wire_messages, _ = _merge_compaction_onto_first_user(
+                compacted_wire_messages, prior_block
+            )
+
+        prompt_text = _build_compaction_prompt(
+            revision=revision,
+            has_prior_summary=has_prior_summary,
+        )
+        compaction_messages: list[Message] = [
+            *compacted_wire_messages,
+            UserMessage(content=prompt_text),
+        ]
+        validate_protocol_sequence(compaction_messages)
+        compaction_req = LLMRequest(
+            system_prompt=frozen_system_prompt,
+            messages=compaction_messages,
+            tools=list(tools),
+            model=model,
+            timeout_s=self.config.compaction_timeout_s,
+        )
+
+        if runner is None:
+            return None, "no CompactionRunner configured", False
+
+        try:
+            raw_summary = await asyncio.wait_for(
+                runner.compact(compaction_req),
+                timeout=self.config.compaction_timeout_s,
+            )
+        except TimeoutError:
+            return (
+                None,
+                f"compaction timed out after {self.config.compaction_timeout_s}s",
+                False,
+            )
+        except asyncio.CancelledError:
+            task = asyncio.current_task()
+            if task is not None and task.cancelling() > 0:
+                raise
+            return None, "compaction cancelled", False
+        except Exception as exc:
+            return None, f"compaction error: {exc}", False
+
+        cleaned_summary = raw_summary.strip()
+        candidate = CompactionEntry(
+            mode="structured",
+            trigger=trigger,
+            summary=cleaned_summary,
+            deterministic_facts=facts,
+            first_kept_entry_id=first_kept_entry_id,
+            compacted_count=len(compacted_entries),
+            compacted_turns=len(compacted_turns),
+            revision=revision,
+            tokens_before=tokens_before,
+            tokens_after=0,
+            fallback_reason=None,
+        )
+        rendered_block = candidate.render_block()
+        post_msgs, rem_block = _merge_compaction_onto_first_user(
+            list(kept_messages), rendered_block
+        )
+        if rem_block:
+            post_msgs = [UserMessage(content=rem_block), *post_msgs]
+        tokens_after = estimate_context_tokens(
+            frozen_system_prompt,
+            tools,
+            post_msgs,
+            max_tool_output_chars=self.config.max_tool_output_chars,
+        )
+        validation_err = _validate_structured_summary(
+            cleaned_summary,
+            tokens_after=tokens_after,
+            token_limit=token_limit,
+        )
+        if validation_err is not None:
+            can_shrink_kept = (
+                tokens_after >= token_limit
+                and bool(cleaned_summary)
+                and all(heading in cleaned_summary for heading in REQUIRED_COMPACTION_HEADINGS)
+            )
+            return None, validation_err, can_shrink_kept
+
+        structured_entry = candidate.model_copy(update={"tokens_after": tokens_after})
+        event = ContextCompactedEvent(
+            turn_id=turn_id,
+            step=step,
+            mode="structured",
+            trigger=trigger,
+            revision=revision,
+            tokens_before=tokens_before,
+            tokens_after=tokens_after,
+            compacted_turns=len(compacted_turns),
+            fallback_reason=None,
+        )
+        return CompactionOutcome(compacted=True, entry=structured_entry, event=event), None, False
+
     async def compact_window(
         self,
         session_id: str,
@@ -856,7 +996,6 @@ class WindowContextBuilder:
         if not compacted_turns:
             return CompactionOutcome(compacted=False, error_reason="No turns selected for compaction.")
 
-        compacted_entries = [e for t in compacted_turns for e in t.raw_entries]
         kept_messages = [m for t in kept_turns for m in t.messages]
         prior_facts = (
             latest_compaction.deterministic_facts
@@ -864,32 +1003,8 @@ class WindowContextBuilder:
             else DeterministicFacts()
         )
         current_todos = store.load_todos_snapshot(session_id)
-        facts = extract_deterministic_facts(prior_facts, compacted_entries, current_todos)
         revision = (latest_compaction.revision + 1) if latest_compaction is not None else 1
-
-        compacted_wire_messages = [m for t in compacted_turns for m in t.messages]
-        if prior_block:
-            compacted_wire_messages, _ = _merge_compaction_onto_first_user(
-                compacted_wire_messages, prior_block
-            )
-
         has_prior_summary = bool(latest_compaction and latest_compaction.summary.strip())
-        prompt_text = _build_compaction_prompt(
-            revision=revision,
-            has_prior_summary=has_prior_summary,
-        )
-        compaction_messages: list[Message] = [
-            *compacted_wire_messages,
-            UserMessage(content=prompt_text),
-        ]
-        validate_protocol_sequence(compaction_messages)
-        compaction_req = LLMRequest(
-            system_prompt=frozen_system_prompt,
-            messages=compaction_messages,
-            tools=list(tools),
-            model=model,
-            timeout_s=self.config.compaction_timeout_s,
-        )
 
         trigger_tokens = int(
             self.config.context_window_tokens * self.config.compaction_trigger_ratio
@@ -900,76 +1015,27 @@ class WindowContextBuilder:
             else max(1, min(trigger_tokens, tokens_before))
         )
 
-        fallback_reason: str | None = None
-        structured_entry: CompactionEntry | None = None
-
-        if runner is None:
-            fallback_reason = "no CompactionRunner configured"
-        else:
-            try:
-                raw_summary = await asyncio.wait_for(
-                    runner.compact(compaction_req),
-                    timeout=self.config.compaction_timeout_s,
-                )
-            except TimeoutError:
-                fallback_reason = f"compaction timed out after {self.config.compaction_timeout_s}s"
-            except asyncio.CancelledError:
-                task = asyncio.current_task()
-                if task is not None and task.cancelling() > 0:
-                    raise
-                fallback_reason = "compaction cancelled"
-            except Exception as exc:
-                fallback_reason = f"compaction error: {exc}"
-            else:
-                cleaned_summary = raw_summary.strip()
-                candidate = CompactionEntry(
-                    mode="structured",
-                    trigger=trigger,
-                    summary=cleaned_summary,
-                    deterministic_facts=facts,
-                    first_kept_entry_id=first_kept_entry_id,
-                    compacted_count=len(compacted_entries),
-                    compacted_turns=len(compacted_turns),
-                    revision=revision,
-                    tokens_before=tokens_before,
-                    tokens_after=0,
-                    fallback_reason=None,
-                )
-                rendered_block = candidate.render_block()
-                post_msgs, rem_block = _merge_compaction_onto_first_user(
-                    kept_messages, rendered_block
-                )
-                if rem_block:
-                    post_msgs = [UserMessage(content=rem_block), *post_msgs]
-                tokens_after = estimate_context_tokens(
-                    frozen_system_prompt,
-                    tools,
-                    post_msgs,
-                    max_tool_output_chars=self.config.max_tool_output_chars,
-                )
-                validation_err = _validate_structured_summary(
-                    cleaned_summary,
-                    tokens_after=tokens_after,
-                    token_limit=token_limit,
-                )
-                if validation_err is None:
-                    structured_entry = candidate.model_copy(update={"tokens_after": tokens_after})
-                else:
-                    fallback_reason = validation_err
-
-        if structured_entry is not None:
-            event = ContextCompactedEvent(
-                turn_id=turn_id,
-                step=step,
-                mode="structured",
-                trigger=trigger,
-                revision=revision,
-                tokens_before=tokens_before,
-                tokens_after=structured_entry.tokens_after,
-                compacted_turns=len(compacted_turns),
-                fallback_reason=None,
-            )
-            return CompactionOutcome(compacted=True, entry=structured_entry, event=event)
+        outcome, fallback_reason, _ = await self._run_structured_compaction_candidate(
+            frozen_system_prompt=frozen_system_prompt,
+            tools=tools,
+            model=model,
+            runner=runner,
+            prior_block=prior_block,
+            prior_facts=prior_facts,
+            current_todos=current_todos,
+            revision=revision,
+            has_prior_summary=has_prior_summary,
+            tokens_before=tokens_before,
+            token_limit=token_limit,
+            compacted_turns=compacted_turns,
+            kept_messages=kept_messages,
+            first_kept_entry_id=first_kept_entry_id,
+            trigger=trigger,
+            turn_id=turn_id,
+            step=step,
+        )
+        if outcome is not None:
+            return outcome
 
         if not (trigger == "threshold" and allow_sliding_window_fallback):
             return CompactionOutcome(compacted=False, error_reason=fallback_reason)
@@ -1029,6 +1095,134 @@ class WindowContextBuilder:
             fallback_reason=fallback_reason,
         )
         return CompactionOutcome(compacted=True, entry=sw_entry, event=sw_event)
+
+    async def force_compact_on_overflow(
+        self,
+        session_id: str,
+        *,
+        base_system_prompt: str,
+        store: SessionStore,
+        runner: CompactionRunner | None,
+        current_turn_user_entry_id: str = "",
+        tools: Sequence[ToolDefinition] = (),
+        latest_usage: TokenUsage | None = None,
+        subsequent_messages: Sequence[Message] = (),
+        model: str | None = None,
+        turn_id: str = "",
+        step: int = 0,
+    ) -> CompactionOutcome:
+        """Force structured compaction over completed prior turns after model context overflow.
+
+        Never drops current-turn entries and never falls back to sliding-window truncation.
+        """
+        entries = store.load_entries(session_id)
+        frozen_system_prompt = _resolve_frozen_system_prompt(entries, base_system_prompt)
+        latest_compaction, _, active_entries = _slice_active_after_compaction(entries)
+
+        if current_turn_user_entry_id:
+            curr_idx = next(
+                (i for i, e in enumerate(active_entries) if e.entry_id == current_turn_user_entry_id),
+                None,
+            )
+            if curr_idx is not None:
+                prior_entries = active_entries[:curr_idx]
+                current_turn_entries = active_entries[curr_idx:]
+            elif any(e.entry_id == current_turn_user_entry_id for e in entries):
+                prior_entries = []
+                current_turn_entries = []
+            else:
+                prior_entries = active_entries
+                current_turn_entries = []
+        else:
+            prior_entries = active_entries
+            current_turn_entries = []
+
+        prior_turns = _group_atomic_turns(prior_entries)
+        if not prior_turns:
+            return CompactionOutcome(
+                compacted=False,
+                error_reason="No prior history available to compact.",
+            )
+
+        prior_block = latest_compaction.render_block() if latest_compaction is not None else ""
+        current_turn_messages = [e.message for e in current_turn_entries]
+        all_active_messages = [m for t in prior_turns for m in t.messages] + current_turn_messages
+        all_active_wire, _ = _merge_compaction_onto_first_user(all_active_messages, prior_block)
+        tokens_before = estimate_calibrated_tokens(
+            frozen_system_prompt,
+            tools,
+            all_active_wire,
+            latest_usage=latest_usage,
+            subsequent_messages=subsequent_messages,
+            max_tool_output_chars=self.config.max_tool_output_chars,
+        )
+
+        prior_facts = (
+            latest_compaction.deterministic_facts
+            if latest_compaction is not None
+            else DeterministicFacts()
+        )
+        current_todos = store.load_todos_snapshot(session_id)
+        revision = (latest_compaction.revision + 1) if latest_compaction is not None else 1
+        has_prior_summary = bool(latest_compaction and latest_compaction.summary.strip())
+
+        trigger_tokens = int(
+            self.config.context_window_tokens * self.config.compaction_trigger_ratio
+        )
+        token_limit = max(1, min(trigger_tokens, tokens_before))
+
+        last_error: str | None = None
+        seen_splits: set[tuple[int, str]] = set()
+        for protected in (2, 1, 0):
+            compacted_prior, kept_prior, kept_prior_first_id = _split_turns_for_compaction(
+                prior_turns, protected
+            )
+            if not compacted_prior:
+                continue
+            first_kept_entry_id = (
+                kept_prior_first_id
+                if kept_prior
+                else (
+                    current_turn_entries[0].entry_id
+                    if current_turn_entries
+                    else current_turn_user_entry_id
+                )
+            )
+            split_key = (len(compacted_prior), first_kept_entry_id)
+            if split_key in seen_splits:
+                continue
+            seen_splits.add(split_key)
+
+            kept_messages = [m for t in kept_prior for m in t.messages] + current_turn_messages
+            outcome, error_reason, can_shrink_kept = await self._run_structured_compaction_candidate(
+                frozen_system_prompt=frozen_system_prompt,
+                tools=tools,
+                model=model,
+                runner=runner,
+                prior_block=prior_block,
+                prior_facts=prior_facts,
+                current_todos=current_todos,
+                revision=revision,
+                has_prior_summary=has_prior_summary,
+                tokens_before=tokens_before,
+                token_limit=token_limit,
+                compacted_turns=compacted_prior,
+                kept_messages=kept_messages,
+                first_kept_entry_id=first_kept_entry_id,
+                trigger="context_overflow",
+                turn_id=turn_id,
+                step=step,
+            )
+            if outcome is not None:
+                return outcome
+            last_error = error_reason
+            if not can_shrink_kept:
+                break
+
+        return CompactionOutcome(
+            compacted=False,
+            error_reason=last_error or "Forced structured compaction failed.",
+        )
 
     async def maybe_compact_after_turn(
         self,

@@ -17,6 +17,7 @@ from smallest_agent.types import (
     AgentEvent,
     AssistantEndEvent,
     AssistantMessage,
+    ContextCompactedEvent,
     MessageEntry,
     StepStartEvent,
     TextDeltaEvent,
@@ -28,6 +29,7 @@ from smallest_agent.types import (
     UserMessage,
 )
 from smallest_agent.ui._demo import create_demo_adapter
+from smallest_agent.ui.errors import format_user_error
 
 InputReader = Callable[[str], Awaitable[str]]
 OutputWriter = Callable[[str], None]
@@ -192,15 +194,27 @@ class _TurnPrinter:
             self._write(_format_tool_end(event))
             return
 
+        if isinstance(event, ContextCompactedEvent):
+            self._close_open_streams()
+            reason = f" ({event.fallback_reason})" if event.fallback_reason else ""
+            self._write(
+                f"[compacted] mode={event.mode} trigger={event.trigger} "
+                f"rev={event.revision} turns={event.compacted_turns} "
+                f"tokens={event.tokens_before}->{event.tokens_after}{reason}\n"
+            )
+            return
+
         if isinstance(event, TurnEndEvent):
             self._close_open_streams()
+            err = event.error or event.result.error
+            if err is not None:
+                self._write(f"[error] {format_user_error(err)}\n")
             summary = (
                 f"[turn:end] status={event.result.status} "
                 f"steps={event.result.steps_executed}"
             )
-            err = event.error or event.result.error
             if err is not None:
-                summary += f" error={err.message}"
+                summary += f" code={err.code} error={err.message}"
             self._write(summary + "\n")
 
 

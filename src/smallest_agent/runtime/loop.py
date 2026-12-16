@@ -402,18 +402,28 @@ async def run_loop(
     permission_policy: ToolPermissionPolicy | None = None,
     approval_gate: ToolApprovalGate | None = None,
     emit_turn_start: bool = True,
+    append_user_input: bool = True,
+    step_offset: int = 0,
 ) -> AsyncIterator[AgentEvent]:
     """Stateless 4-step agent loop yielding symmetric AgentEvent lifecycle events."""
     validate_protocol_sequence(ctx.history)
     policy = permission_policy or AllowAllPermissionPolicy()
-    effective_user_input = (
-        f"{ctx.user_compaction_block.strip()}\n\n{ctx.user_input}"
-        if ctx.user_compaction_block.strip()
-        else ctx.user_input
-    )
-    user_message = UserMessage(content=effective_user_input, reminders=list(ctx.user_reminders))
-    conversation: list[Message] = [*ctx.history, user_message]
-    new_messages: list[Message] = [user_message]
+    if append_user_input:
+        effective_user_input = (
+            f"{ctx.user_compaction_block.strip()}\n\n{ctx.user_input}"
+            if ctx.user_compaction_block.strip()
+            else ctx.user_input
+        )
+        user_message = UserMessage(content=effective_user_input, reminders=list(ctx.user_reminders))
+        conversation: list[Message] = [*ctx.history, user_message]
+        new_messages: list[Message] = [user_message]
+    else:
+        user_message = next(
+            (m for m in reversed(ctx.history) if isinstance(m, UserMessage)),
+            UserMessage(content=ctx.user_input, reminders=list(ctx.user_reminders)),
+        )
+        conversation = list(ctx.history)
+        new_messages = []
     tool_definitions = registry.definitions()
 
     if emit_turn_start:
@@ -431,14 +441,15 @@ async def run_loop(
     turn_status: TurnStatus = "completed"
     turn_error: ErrorInfo | None = None
 
-    for step in range(1, ctx.max_steps + 1):
+    for local_step in range(1, ctx.max_steps + 1):
         # Checkpoint 1: cooperative cancellation before invoking LLM
         if cancel is not None and cancel.is_cancelled:
             turn_status = "interrupted"
             break
 
         step_t0 = time.monotonic()
-        steps_executed = step
+        step = step_offset + local_step
+        steps_executed = local_step
         yield StepStartEvent(turn_id=ctx.turn_id, step=step)
 
         req = LLMRequest(
@@ -795,7 +806,7 @@ async def run_loop(
             )
             break
 
-        if step == ctx.max_steps:
+        if local_step == ctx.max_steps:
             turn_status = "max_steps"
             yield StepEndEvent(
                 turn_id=ctx.turn_id,
@@ -824,7 +835,7 @@ async def run_loop(
     )
     yield TurnEndEvent(
         turn_id=ctx.turn_id,
-        step=steps_executed,
+        step=(step_offset + steps_executed) if steps_executed > 0 else 0,
         result=turn_result,
         error=turn_error,
     )

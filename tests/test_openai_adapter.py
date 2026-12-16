@@ -149,6 +149,16 @@ def _auth_error() -> openai.AuthenticationError:
     return openai.AuthenticationError("Invalid API key", response=resp, body=None)
 
 
+def _bad_request_error(message: str, *, body: Any = None, status_code: int = 400) -> openai.APIStatusError:
+    req = httpx_mod.Request("POST", "https://api.example.com/v1/chat/completions")
+    resp = httpx_mod.Response(status_code, request=req)
+    if status_code == 400:
+        return openai.BadRequestError(message, response=resp, body=body)
+    if status_code == 422:
+        return openai.UnprocessableEntityError(message, response=resp, body=body)
+    return openai.APIStatusError(message, response=resp, body=body)
+
+
 def test_wire_payload_mapping_and_protocol_satisfaction() -> None:
     cfg = AgentConfig(_env_file=None, openai_model="gpt-4o-mini", max_tool_output_chars=50)
     adapter = OpenAIAdapter(settings=cfg, client=_FakeAsyncOpenAI([]))
@@ -587,3 +597,76 @@ def test_build_messages_renders_user_reminders_deterministically() -> None:
     ]
     assert "<system-reminder>" in wire[3]["content"]
     assert u_rem.content == "Follow up"
+
+
+@pytest.mark.parametrize(
+    "exc_factory",
+    [
+        lambda: _bad_request_error(
+            "Model rejected request",
+            body={"error": {"code": "context_length_exceeded", "message": "limit hit"}},
+            status_code=400,
+        ),
+        lambda: _bad_request_error(
+            "This model's maximum context length is 8192 tokens.",
+            body={"code": "invalid_request_error"},
+            status_code=400,
+        ),
+        lambda: _bad_request_error(
+            "Prompt is too long: 150000 tokens > 128000 maximum",
+            body=None,
+            status_code=422,
+        ),
+        lambda: _bad_request_error(
+            "Payload has TOO MANY TOKENS for this endpoint.",
+            body={"detail": "too many tokens"},
+            status_code=413,
+        ),
+        lambda: _bad_request_error(
+            "Input length 99999 is too long for context window.",
+            body=None,
+            status_code=400,
+        ),
+        lambda: _bad_request_error(
+            "Request exceeds the context window of gpt-test.",
+            body=None,
+            status_code=400,
+        ),
+        lambda: ProviderError("context_length_exceeded", "upstream overflow", retryable=True),
+    ],
+)
+async def test_context_length_exceeded_classification_and_zero_auto_retry(
+    exc_factory: Any,
+) -> None:
+    client = _FakeAsyncOpenAI([exc_factory()])
+    adapter = OpenAIAdapter(
+        settings=AgentConfig(_env_file=None, max_retries=3),
+        client=client,
+        retry_base_delay_s=0.0,
+    )
+
+    with pytest.raises(ProviderError) as exc_info:
+        async for _ in adapter.stream(LLMRequest(messages=[UserMessage(content="huge")])):
+            pass
+
+    assert len(client.completions.calls) == 1
+    assert exc_info.value.code == "CONTEXT_LENGTH_EXCEEDED"
+    assert exc_info.value.retryable is False
+    assert exc_info.value.partial is False
+
+
+async def test_non_overflow_bad_request_stays_bad_request() -> None:
+    client = _FakeAsyncOpenAI(
+        [_bad_request_error("Unknown parameter 'foo'", body={"code": "invalid_param"}, status_code=400)]
+    )
+    adapter = OpenAIAdapter(
+        settings=AgentConfig(_env_file=None, max_retries=2),
+        client=client,
+        retry_base_delay_s=0.0,
+    )
+    with pytest.raises(ProviderError) as exc_info:
+        async for _ in adapter.stream(LLMRequest(messages=[UserMessage(content="hi")])):
+            pass
+    assert len(client.completions.calls) == 1
+    assert exc_info.value.code == "BAD_REQUEST"
+    assert exc_info.value.retryable is False

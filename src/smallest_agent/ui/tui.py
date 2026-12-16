@@ -17,6 +17,7 @@ from smallest_agent.harness import AgentHarness, TurnStream
 from smallest_agent.types import (
     AssistantEndEvent,
     AssistantMessage,
+    ContextCompactedEvent,
     MessageEntry,
     StepStartEvent,
     TextDeltaEvent,
@@ -28,6 +29,11 @@ from smallest_agent.types import (
     UserMessage,
 )
 from smallest_agent.ui._demo import create_demo_adapter
+from smallest_agent.ui.errors import (
+    format_compaction_chat_divider,
+    format_compaction_inspector_line,
+    format_user_error,
+)
 
 
 class SessionListItem(ListItem):
@@ -256,6 +262,12 @@ class SmallestAgentApp(App[None]):
                 inspector_log.write(f"[tool:start] {ev.call.name}({args_repr})")
             elif isinstance(ev, ToolEndEvent):
                 inspector_log.write(_format_tool_end_line(ev))
+            elif isinstance(ev, ContextCompactedEvent):
+                inspector_log.write(format_compaction_inspector_line(ev))
+            elif isinstance(ev, TurnEndEvent):
+                err = ev.error or ev.result.error
+                if err is not None:
+                    inspector_log.write(f"[error] code={err.code} message={err.message}")
 
         running_tag = "Running" if session_id in self._active_streams else "Ready"
         status_bar.update(f"Session: {session_id[:8]} | Status: {running_tag}")
@@ -414,15 +426,29 @@ class SmallestAgentApp(App[None]):
                 elif isinstance(event, ToolEndEvent):
                     if is_visible:
                         inspector_log.write(_format_tool_end_line(event))
+                elif isinstance(event, ContextCompactedEvent):
+                    if is_visible:
+                        chat_log.write(format_compaction_chat_divider(event))
+                        inspector_log.write(format_compaction_inspector_line(event))
                 elif isinstance(event, TurnEndEvent):
                     if is_visible:
                         inspector_thought.update("")
                         streaming_preview.update("")
-                        status_bar.update(
-                            f"Session: {session_id[:8]} | "
-                            f"Status: {event.result.status} | "
-                            f"Steps: {event.result.steps_executed}"
-                        )
+                        err = event.error or event.result.error
+                        if err is not None:
+                            chat_log.write(f"[Error] {format_user_error(err)}")
+                            inspector_log.write(f"[error] code={err.code} message={err.message}")
+                            status_bar.update(
+                                f"Session: {session_id[:8]} | "
+                                f"Status: {event.result.status} ({err.code}) | "
+                                f"Steps: {event.result.steps_executed}"
+                            )
+                        else:
+                            status_bar.update(
+                                f"Session: {session_id[:8]} | "
+                                f"Status: {event.result.status} | "
+                                f"Steps: {event.result.steps_executed}"
+                            )
                         self._update_inspector_summary(session_id)
         finally:
             await stream.aclose()
