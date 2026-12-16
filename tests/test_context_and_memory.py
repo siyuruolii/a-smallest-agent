@@ -22,10 +22,12 @@ from smallest_agent.types import (
     AssistantEvent,
     AssistantMessage,
     CompactionEntry,
+    ContextCompactedEvent,
     LLMRequest,
     MemoryEntry,
     MessageEntry,
     SessionHeaderEntry,
+    TokenUsage,
     ToolCall,
     ToolMessage,
     ToolResult,
@@ -53,18 +55,34 @@ def test_tool_message_metadata_copy_and_backwards_compat() -> None:
 
 
 async def test_multiturn_compaction_folding_and_fixed_slot_ordering(tmp_path: Path) -> None:
-    steps = []
-    for idx in range(1, 13):
-        steps.append(AssistantDone(text=f"第 {idx} 轮回复：已记录核心要点 {idx}。", finish_reason="stop"))
+    def _scripted_step(req: LLMRequest) -> AssistantDone:
+        last = req.messages[-1]
+        if isinstance(last, UserMessage) and "## Goal & Constraints" in last.content:
+            return AssistantDone(
+                text=(
+                    "## Goal & Constraints\nKeep answers concise.\n\n"
+                    "## Decisions & State Evolution\n- Initial preference captured.\n\n"
+                    "## Completed Work\n- Answered earlier turns.\n\n"
+                    "## Active Context & Open Items\n- Continue confirming progress."
+                ),
+                finish_reason="stop",
+                usage=TokenUsage(prompt_tokens=100, completion_tokens=40, total_tokens=140),
+            )
+        turn_no = sum(1 for m in req.messages if isinstance(m, UserMessage))
+        prompt_tokens = 6100 if turn_no >= 4 else 2000
+        return AssistantDone(
+            text=f"第 {turn_no} 轮回复：已记录核心要点。",
+            finish_reason="stop",
+            usage=TokenUsage(prompt_tokens=prompt_tokens, completion_tokens=30, total_tokens=prompt_tokens + 30),
+        )
 
-    adapter = FakeAdapter(steps=steps)
+    adapter = FakeAdapter(steps=[_scripted_step for _ in range(25)])
     builder = WindowContextBuilder(
         ContextConfig(
-            max_recent_turns=4,
-            max_history_chars=5000,
-            keep_recent_full_tool_turns=2,
-            pruned_tool_output_chars=120,
-            summary_max_chars=1500,
+            context_window_tokens=8000,
+            compaction_trigger_ratio=0.75,
+            compaction_low_watermark_ratio=0.50,
+            compaction_protected_turns=2,
         )
     )
     harness = AgentHarness(
@@ -77,42 +95,46 @@ async def test_multiturn_compaction_folding_and_fixed_slot_ordering(tmp_path: Pa
     res1, _ = await harness.run_turn("s_compact", "记住：以后回答我都要简明扼要，不要废话。")
     assert res1.status == "completed"
 
-    for turn_idx in range(2, 13):
-        res, _ = await harness.run_turn("s_compact", f"第 {turn_idx} 个问题：请确认进度 {turn_idx}")
+    compaction_events_seen: list[ContextCompactedEvent] = []
+    for turn_idx in range(2, 10):
+        res, events = await harness.run_turn("s_compact", f"第 {turn_idx} 个问题：请确认进度 {turn_idx}")
         assert res.status == "completed"
+        compaction_events_seen.extend(
+            ev for ev in events if isinstance(ev, ContextCompactedEvent)
+        )
 
     entries = harness.get_entries("s_compact")
     compactions = [e for e in entries if isinstance(e, CompactionEntry)]
     memories = harness.get_memories("s_compact")
     message_entries = [e for e in entries if isinstance(e, MessageEntry)]
 
-    # Compaction occurred multiple times (folding prior summary + newly compacted turns).
+    # Between-turn compaction occurred multiple times (revision=1 then incremental revision>=2).
     assert len(compactions) >= 2
+    assert compactions[0].revision == 1
+    assert compactions[1].revision == 2
+    assert len(compaction_events_seen) == len(compactions)
     assert len(memories) >= 1
     assert memories[0].source == "user_input"
     assert memories[0].timestamp.tzinfo is not None
 
-    # Old entries remain completely intact in session.jsonl (append-only: 12 user + 12 assistant = 24).
-    assert len(message_entries) == 24
+    # Old entries remain completely intact in session.jsonl (append-only: 9 user + 9 assistant = 18).
+    assert len(message_entries) == 18
     validate_protocol_sequence([e.message for e in message_entries])
 
-    # Inspect the final LLMRequest (turn 12) for frozen system_prompt & append-only compaction/reminder layout.
-    final_req = adapter.requests[-1]
-    validate_protocol_sequence(final_req.messages)
-    assert final_req.system_prompt == "Base System Prompt"
-    assert "## Memory" not in final_req.system_prompt
-    assert "## Conversation Summary" not in final_req.system_prompt
+    # Inspect the final normal turn LLMRequest for frozen system_prompt & append-only compaction/reminder layout.
+    final_turn_req = adapter.requests[-1]
+    validate_protocol_sequence(final_turn_req.messages)
+    assert final_turn_req.system_prompt == "Base System Prompt"
+    assert "## Memory" not in final_turn_req.system_prompt
+    assert "## Conversation Summary" not in final_turn_req.system_prompt
 
-    user_msgs_in_window = [m for m in final_req.messages if isinstance(m, UserMessage)]
-    # At most max_recent_turns (4) historical turns plus the incoming turn 12 user message.
-    assert len(user_msgs_in_window[:-1]) <= 4
-    assert user_msgs_in_window[-1].content.startswith("第 12 个问题")
+    user_msgs_in_window = [m for m in final_turn_req.messages if isinstance(m, UserMessage)]
+    assert user_msgs_in_window[-1].content.startswith("第 9 个问题")
 
     # Compaction summary is merged onto the first kept UserMessage in memory only.
     first_kept_content = user_msgs_in_window[0].to_llm_content()
     assert "<compaction_summary>" in first_kept_content
-    assert "第 2 个问题" in first_kept_content
-    assert "第 7 个问题" in first_kept_content
+    assert "## Goal & Constraints" in first_kept_content
 
     # Recalled memory is injected via <system-reminder> on the incoming UserMessage.
     active_user_wire = user_msgs_in_window[-1].to_llm_content()
@@ -126,12 +148,12 @@ async def test_multiturn_compaction_folding_and_fixed_slot_ordering(tmp_path: Pa
             assert "<compaction_summary>" not in entry.message.content
 
 
-def test_compaction_triggers_on_max_history_chars_and_keeps_atomic_pairs(tmp_path: Path) -> None:
+async def test_compaction_triggers_on_token_threshold_and_keeps_atomic_pairs(tmp_path: Path) -> None:
     store = SessionStore(tmp_path)
-    store.create_session(session_id="s_chars", title="Char Budget")
+    store.create_session(session_id="s_tokens", title="Token Budget")
 
-    # 3 turns with tool calls: within max_recent_turns=8, but exceeding max_history_chars=450.
-    for idx in range(1, 4):
+    # 4 turns with tool calls: exceeds 75% of a 600-token window (trigger=450).
+    for idx in range(1, 5):
         tc = ToolCall(
             id=f"tc_{idx}",
             name="search",
@@ -139,47 +161,87 @@ def test_compaction_triggers_on_max_history_chars_and_keeps_atomic_pairs(tmp_pat
             raw_arguments=f'{{"query":"topic {idx}"}}',
         )
         store.append_entries(
-            "s_chars",
+            "s_tokens",
             [
-                MessageEntry(message=UserMessage(content=f"Turn {idx} question " + ("A" * 120))),
+                MessageEntry(message=UserMessage(content=f"Turn {idx} question " + ("A" * 160))),
                 MessageEntry(message=AssistantMessage(content="", tool_calls=[tc])),
                 MessageEntry(
                     message=ToolMessage(
                         tool_call_id=f"tc_{idx}",
                         tool_name="search",
-                        output=f"Result {idx} " + ("B" * 120),
+                        output=f"Result {idx} " + ("B" * 160),
                         ok=True,
-                        metadata={"doc_id": f"doc_{idx}"},
+                        metadata={"query": f"topic {idx}", "doc_ids": [f"doc_{idx}"]},
                     )
                 ),
-                MessageEntry(message=AssistantMessage(content=f"Turn {idx} answer " + ("C" * 120))),
+                MessageEntry(message=AssistantMessage(content=f"Turn {idx} answer " + ("C" * 160))),
             ],
         )
 
     builder = WindowContextBuilder(
         ContextConfig(
-            max_recent_turns=8,
-            max_history_chars=450,
-            keep_recent_full_tool_turns=1,
-            pruned_tool_output_chars=80,
+            context_window_tokens=600,
+            compaction_trigger_ratio=0.75,
+            compaction_low_watermark_ratio=0.50,
+            compaction_protected_turns=2,
         )
     )
+    # Turn-start build() must NOT run LLM compaction or emit pending CompactionEntry.
     snapshot = builder.build(
-        "s_chars",
+        "s_tokens",
         "Next question",
         base_system_prompt="SYS",
         store=store,
     )
     assert isinstance(snapshot, ContextSnapshot)
-    assert len(snapshot.pending_entries) == 1
-    compaction = snapshot.pending_entries[0]
-    assert isinstance(compaction, CompactionEntry)
-    assert compaction.compacted_count == 8  # 2 oldest turns * 4 MessageEntries each
-    validate_protocol_sequence(snapshot.history)
-    # Kept only Turn 3 (4 messages), never split mid tool-call pair.
-    assert [m.role for m in snapshot.history] == ["user", "assistant", "tool", "assistant"]
-    assert "Turn 1 question" in compaction.summary
-    assert "Turn 2 question" in compaction.summary
+    assert snapshot.pending_entries == []
+    assert snapshot.estimated_tokens >= 450
+    assert snapshot.usage_ratio >= 0.75
+
+    class _FakeCompactionRunner:
+        async def compact(self, req: LLMRequest) -> str:
+            return (
+                "## Goal & Constraints\nFind topics.\n\n"
+                "## Decisions & State Evolution\n- Topic 1 checked.\n\n"
+                "## Completed Work\n- Ran search.\n\n"
+                "## Active Context & Open Items\n- Continue."
+            )
+
+    outcome = await builder.maybe_compact_after_turn(
+        "s_tokens",
+        base_system_prompt="SYS",
+        store=store,
+        runner=_FakeCompactionRunner(),
+    )
+    assert outcome.compacted is True
+    assert outcome.entry is not None
+    assert outcome.entry.mode == "structured"
+    assert outcome.entry.compacted_turns == 2  # k=4, protected=2 -> compacts Turns 1 & 2, keeps Turns 3 & 4
+    assert outcome.entry.compacted_count == 8
+    assert "search: topic 1 -> [doc_1]" in outcome.entry.deterministic_facts.tool_facts
+    assert "search: topic 2 -> [doc_2]" in outcome.entry.deterministic_facts.tool_facts
+    store.append_entry("s_tokens", outcome.entry)
+
+    rebuilt_snapshot = builder.build(
+        "s_tokens",
+        "Next question",
+        base_system_prompt="SYS",
+        store=store,
+    )
+    validate_protocol_sequence(rebuilt_snapshot.history)
+    # Kept Turns 3 and 4 (8 messages), never split mid tool-call pair.
+    assert [m.role for m in rebuilt_snapshot.history] == [
+        "user",
+        "assistant",
+        "tool",
+        "assistant",
+        "user",
+        "assistant",
+        "tool",
+        "assistant",
+    ]
+    assert "<compaction_summary>" in rebuilt_snapshot.history[0].content  # type: ignore[union-attr]
+    assert "<deterministic_facts>" in rebuilt_snapshot.history[0].content  # type: ignore[union-attr]
 
 
 async def test_tool_pruning_preserves_anchors_for_followup_6_plus_turns_later(
@@ -266,14 +328,7 @@ async def test_tool_pruning_preserves_anchors_for_followup_6_plus_turns_later(
             yield AssistantDone(text="Intermediate acknowledgement.", finish_reason="stop")
 
     adapter = _AnchorFollowupAdapter()
-    builder = WindowContextBuilder(
-        ContextConfig(
-            max_recent_turns=10,
-            max_history_chars=20000,
-            keep_recent_full_tool_turns=3,
-            pruned_tool_output_chars=140,
-        )
-    )
+    builder = WindowContextBuilder(ContextConfig())
     harness = AgentHarness(tmp_path, adapter, context_builder=builder)
 
     res1, _ = await harness.run_turn("s_prune", "Read architecture and add todo")

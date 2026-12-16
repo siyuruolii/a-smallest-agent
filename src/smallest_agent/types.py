@@ -442,6 +442,17 @@ class ToolEndEvent(_BaseAgentEvent):
     skipped: bool = False
 
 
+class ContextCompactedEvent(_BaseAgentEvent):
+    type: Literal["context_compacted"] = "context_compacted"
+    mode: Literal["structured", "sliding_window"]
+    trigger: Literal["threshold", "context_overflow"] = "threshold"
+    revision: int
+    tokens_before: int
+    tokens_after: int
+    compacted_turns: int
+    fallback_reason: str | None = None
+
+
 AgentEvent = Annotated[
     TurnStartEvent
     | TurnEndEvent
@@ -455,7 +466,8 @@ AgentEvent = Annotated[
     | ToolStartEvent
     | ToolApprovalRequestedEvent
     | ToolApprovalResolvedEvent
-    | ToolEndEvent,
+    | ToolEndEvent
+    | ContextCompactedEvent,
     Field(discriminator="type"),
 ]
 
@@ -479,11 +491,60 @@ class MessageEntry(_BaseSessionEntry):
     message: Message
 
 
+class DeterministicFacts(BaseModel, frozen=True):
+    """Programmatically extracted deterministic tail preventing summary drift."""
+
+    files_read: list[str] = Field(default_factory=list)
+    dirs_listed: list[str] = Field(default_factory=list)
+    todo_refs: list[str] = Field(default_factory=list)
+    tool_facts: list[str] = Field(default_factory=list)
+    referenced_paths: list[str] = Field(default_factory=list)
+
+    def render(self) -> str:
+        """Render `<deterministic_facts>...</deterministic_facts>` block, or `''` if empty."""
+        sections: list[str] = []
+        if self.files_read:
+            sections.append("files_read:\n" + "\n".join(f"- {item}" for item in self.files_read))
+        if self.dirs_listed:
+            sections.append("dirs_listed:\n" + "\n".join(f"- {item}" for item in self.dirs_listed))
+        if self.todo_refs:
+            sections.append("todo_refs:\n" + "\n".join(f"- {item}" for item in self.todo_refs))
+        if self.tool_facts:
+            sections.append("tool_facts:\n" + "\n".join(f"- {item}" for item in self.tool_facts))
+        if self.referenced_paths:
+            sections.append(
+                "referenced_paths:\n" + "\n".join(f"- {item}" for item in self.referenced_paths)
+            )
+        if not sections:
+            return ""
+        body = "\n".join(sections)
+        return f"<deterministic_facts>\n{body}\n</deterministic_facts>"
+
+
 class CompactionEntry(_BaseSessionEntry):
     type: Literal["compaction"] = "compaction"
-    summary: str
-    first_kept_entry_id: str
+    mode: Literal["structured", "sliding_window"] = "structured"
+    trigger: Literal["threshold", "context_overflow"] = "threshold"
+    summary: str = ""
+    deterministic_facts: DeterministicFacts = Field(default_factory=DeterministicFacts)
+    first_kept_entry_id: str = ""
     compacted_count: int = 0
+    compacted_turns: int = 0
+    revision: int = 1
+    tokens_before: int = 0
+    tokens_after: int = 0
+    fallback_reason: str | None = None
+
+    def render_block(self) -> str:
+        """Combine `<compaction_summary>...</compaction_summary>` with `deterministic_facts.render()`."""
+        parts: list[str] = []
+        cleaned_summary = self.summary.strip()
+        if cleaned_summary:
+            parts.append(f"<compaction_summary>\n{cleaned_summary}\n</compaction_summary>")
+        facts_block = self.deterministic_facts.render()
+        if facts_block:
+            parts.append(facts_block)
+        return "\n\n".join(parts)
 
 
 class MemoryEntry(_BaseSessionEntry):
@@ -507,3 +568,8 @@ class ContextSnapshot(BaseModel, frozen=True):
     pending_entries: list[SessionEntry] = Field(default_factory=list)
     user_reminders: list[str] = Field(default_factory=list)
     compaction_block: str = ""
+    estimated_tokens: int = 0
+    context_window_tokens: int = 128000
+    usage_ratio: float = 0.0
+    active_compaction: CompactionEntry | None = None
+    compaction_event: ContextCompactedEvent | None = None

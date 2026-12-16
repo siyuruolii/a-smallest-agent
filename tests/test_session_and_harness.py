@@ -31,6 +31,7 @@ from smallest_agent.types import (
     AssistantEvent,
     AssistantMessage,
     CompactionEntry,
+    ContextCompactedEvent,
     LLMRequest,
     MemoryEntry,
     MessageEntry,
@@ -708,3 +709,66 @@ async def test_abnormal_previous_turn_reminders_for_error_max_steps_and_interrup
     ][-1]
     assert persisted_u2.content == "Continue after cancel"
     assert persisted_u2.reminders == u_after_int.reminders
+
+
+async def test_turn_stream_emits_context_compacted_before_turn_end_and_traces(tmp_path: Path) -> None:
+    cfg = load_config(
+        openai_api_key="sk-test",
+        context_window_tokens=8000,
+        compaction_trigger_ratio=0.75,
+        compaction_low_watermark_ratio=0.50,
+        compaction_protected_turns=2,
+    )
+    valid_summary = (
+        "## Goal & Constraints\nTest harness wiring.\n\n"
+        "## Decisions & State Evolution\n- Keep it clean.\n\n"
+        "## Completed Work\n- Answered turn 1.\n\n"
+        "## Active Context & Open Items\n- Ready for turn 2."
+    )
+    adapter = FakeAdapter(
+        steps=[
+            # Turn 1: below 75% (5900 < 6000) -> no compaction
+            AssistantDone(
+                text="First reply.",
+                finish_reason="stop",
+                usage=TokenUsage(prompt_tokens=5850, completion_tokens=50, total_tokens=5900),
+            ),
+            # Turn 2: reaches 75% (5980 + 60 = 6040 >= 6000) -> triggers compaction at turn end
+            AssistantDone(
+                text="Second reply.",
+                finish_reason="stop",
+                usage=TokenUsage(prompt_tokens=5980, completion_tokens=60, total_tokens=6040),
+            ),
+            # Compaction call via AdapterCompactionRunner
+            [
+                TextDelta(delta=valid_summary[:40]),
+                TextDelta(delta=valid_summary[40:]),
+                AssistantDone(text=valid_summary, finish_reason="stop"),
+            ],
+        ]
+    )
+    harness = AgentHarness(tmp_path, adapter, config=cfg, system_prompt="Sys")
+
+    res1, ev1 = await harness.run_turn("s_harness_comp", "Turn 1")
+    assert res1.status == "completed"
+    assert not any(isinstance(e, ContextCompactedEvent) for e in ev1)
+
+    res2, ev2 = await harness.run_turn("s_harness_comp", "Turn 2")
+    assert res2.status == "completed"
+    comp_indices = [i for i, e in enumerate(ev2) if isinstance(e, ContextCompactedEvent)]
+    turn_end_indices = [i for i, e in enumerate(ev2) if isinstance(e, TurnEndEvent)]
+    assert len(comp_indices) == 1
+    assert len(turn_end_indices) == 1
+    assert comp_indices[0] < turn_end_indices[0]
+
+    comp_ev = ev2[comp_indices[0]]
+    assert isinstance(comp_ev, ContextCompactedEvent)
+    assert comp_ev.mode == "structured"
+    assert comp_ev.trigger == "threshold"
+    assert comp_ev.tokens_before == 6040
+
+    traces = harness.read_traces("s_harness_comp")
+    trace_types = [t.event_type for t in traces]
+    assert "context_compacted" in trace_types
+    assert trace_types.index("context_compacted") < len(trace_types) - 1
+    assert trace_types[-1] == "turn_end"

@@ -19,6 +19,8 @@ from smallest_agent.runtime.loop import (
 )
 from smallest_agent.runtime.tracer import Tracer, TraceRecord
 from smallest_agent.session.context import (
+    CompactionRunner,
+    ContextConfig,
     WindowContextBuilder,
     build_turn_reminders,
     detect_previous_turn_abnormality,
@@ -31,11 +33,14 @@ from smallest_agent.tools import ToolRegistry, build_default_registry
 from smallest_agent.types import (
     AgentContext,
     AgentEvent,
+    AssistantDone,
     AssistantEndEvent,
     AssistantMessage,
     CancelToken,
     CompactionEntry,
+    ContextCompactedEvent,
     ContextSnapshot,
+    LLMRequest,
     MemoryEntry,
     Message,
     MessageEntry,
@@ -44,6 +49,8 @@ from smallest_agent.types import (
     StepEndEvent,
     StepOutcome,
     StepStartEvent,
+    TextDelta,
+    TokenUsage,
     ToolContext,
     ToolEndEvent,
     ToolMessage,
@@ -104,6 +111,75 @@ async def _close_async_iter(aiter: AsyncIterator[Any]) -> None:
             await aclose()
 
 
+class AdapterCompactionRunner:
+    """Thin `CompactionRunner` adapter wrapping `ProviderAdapter.stream(req)`."""
+
+    def __init__(self, adapter: ProviderAdapter, *, timeout_s: float = 45.0) -> None:
+        self._adapter = adapter
+        self._timeout_s = timeout_s
+
+    async def compact(self, req: LLMRequest) -> str:
+        effective_timeout = (
+            req.timeout_s if "timeout_s" in req.model_fields_set else self._timeout_s
+        )
+        effective_req = (
+            req
+            if "timeout_s" in req.model_fields_set
+            else req.model_copy(update={"timeout_s": effective_timeout})
+        )
+
+        async def _collect() -> str:
+            text_parts: list[str] = []
+            done_text: str | None = None
+            stream_iter = self._adapter.stream(effective_req)
+            try:
+                async for event in stream_iter:
+                    if isinstance(event, TextDelta):
+                        text_parts.append(event.delta)
+                    elif isinstance(event, AssistantDone):
+                        done_text = event.text
+                        break
+            finally:
+                await _close_async_iter(stream_iter)
+            if done_text is not None:
+                return done_text
+            return "".join(text_parts)
+
+        return await asyncio.wait_for(_collect(), timeout=effective_timeout)
+
+
+def _resolve_calibrated_usage(
+    entries: Sequence[SessionEntry],
+    traces: Sequence[TraceRecord],
+) -> tuple[TokenUsage | None, list[Message]]:
+    """Find latest post-compaction `AssistantEndEvent.usage` and subsequent persisted messages."""
+    latest_compaction_idx = -1
+    for idx, entry in enumerate(entries):
+        if isinstance(entry, CompactionEntry):
+            latest_compaction_idx = idx
+    active_msg_entries = [
+        e for e in entries[latest_compaction_idx + 1 :] if isinstance(e, MessageEntry)
+    ]
+    if not active_msg_entries:
+        return None, []
+
+    for rec in reversed(traces):
+        ev = rec.event
+        if isinstance(ev, ContextCompactedEvent):
+            break
+        if not isinstance(ev, AssistantEndEvent):
+            continue
+        if ev.finish_reason == "error" or ev.usage is None:
+            continue
+        if ev.usage.prompt_tokens + ev.usage.completion_tokens <= 0:
+            continue
+        for match_idx in range(len(active_msg_entries) - 1, -1, -1):
+            if active_msg_entries[match_idx].message == ev.message:
+                subsequent = [e.message for e in active_msg_entries[match_idx + 1 :]]
+                return ev.usage, subsequent
+    return None, []
+
+
 def _persist_closed_step(
     store: SessionStore,
     session_id: str,
@@ -162,6 +238,7 @@ class TurnStream:
         context_window_tokens: int | None = None,
         seen_sessions: set[str] | None = None,
         last_todos_by_session: dict[str, list[dict[str, Any]]] | None = None,
+        compaction_runner: CompactionRunner | None = None,
     ) -> None:
         self.turn_id = turn_id
         self.session_id = session_id
@@ -188,6 +265,7 @@ class TurnStream:
         self._last_todos_by_session = (
             last_todos_by_session if last_todos_by_session is not None else {}
         )
+        self._compaction_runner = compaction_runner
 
         self._cancel_token = CancelToken()
         self._result: TurnResult | None = None
@@ -224,10 +302,12 @@ class TurnStream:
     def _resolve_previous_turn_status(
         self,
         entries: Sequence[SessionEntry],
+        traces: Sequence[TraceRecord] | None = None,
     ) -> tuple[str | None, str | None]:
         if not any(isinstance(e, MessageEntry) for e in entries):
             return None, None
-        traces = self._tracer.read_traces(self.session_id)
+        if traces is None:
+            traces = self._tracer.read_traces(self.session_id)
         turn_starts = [r for r in traces if isinstance(r.event, TurnStartEvent)]
         turn_ends = [r for r in traces if isinstance(r.event, TurnEndEvent)]
         if turn_starts and (not turn_ends or turn_starts[-1].turn_id != turn_ends[-1].turn_id):
@@ -257,6 +337,8 @@ class TurnStream:
                 header.system_prompt if header.system_prompt != "" else self._base_system_prompt
             )
             entries_before = self._store.load_entries(self.session_id)
+            traces_before = self._tracer.read_traces(self.session_id)
+            tool_definitions = self._registry.definitions()
 
             recalled: list[MemoryEntry] = []
             if self._memory_manager is not None:
@@ -266,16 +348,35 @@ class TurnStream:
                     store=self._store,
                 )
 
-            snapshot = self._context_builder.build(
-                self.session_id,
-                self._user_input,
-                base_system_prompt=effective_base_prompt,
-                store=self._store,
-                recalled_memories=recalled,
-            )
+            if isinstance(self._context_builder, WindowContextBuilder):
+                turn_start_usage, turn_start_subseq = _resolve_calibrated_usage(
+                    entries_before, traces_before
+                )
+                snapshot = self._context_builder.build(
+                    self.session_id,
+                    self._user_input,
+                    base_system_prompt=effective_base_prompt,
+                    store=self._store,
+                    recalled_memories=recalled,
+                    tools=tool_definitions,
+                    latest_usage=turn_start_usage,
+                    subsequent_messages=turn_start_subseq,
+                )
+            else:
+                snapshot = self._context_builder.build(
+                    self.session_id,
+                    self._user_input,
+                    base_system_prompt=effective_base_prompt,
+                    store=self._store,
+                    recalled_memories=recalled,
+                )
             if snapshot.pending_entries:
                 self._store.append_entries(self.session_id, snapshot.pending_entries)
 
+            latest_compaction = next(
+                (e for e in reversed(entries_before) if isinstance(e, CompactionEntry)),
+                None,
+            )
             todos = self._store.load_todos_snapshot(self.session_id)
             has_prior_messages = any(isinstance(e, MessageEntry) for e in entries_before)
             is_resume = (self.session_id not in self._seen_sessions) and has_prior_messages
@@ -288,7 +389,9 @@ class TurnStream:
             post_compaction = is_post_compaction_boundary(
                 entries_before, snapshot.pending_entries
             )
-            prev_status, prev_error = self._resolve_previous_turn_status(entries_before)
+            prev_status, prev_error = self._resolve_previous_turn_status(
+                entries_before, traces=traces_before
+            )
             reminders = build_turn_reminders(
                 recalled_memories=recalled,
                 todos=todos,
@@ -297,6 +400,7 @@ class TurnStream:
                 post_compaction=post_compaction,
                 previous_turn_status=prev_status,
                 previous_turn_error=prev_error,
+                sliding_window_compaction=latest_compaction,
             )
             if not isinstance(self._context_builder, WindowContextBuilder):
                 for item in snapshot.user_reminders:
@@ -344,27 +448,12 @@ class TurnStream:
             )
             step_assistant_msg: AssistantMessage | None = None
             step_tool_msgs: list[ToolMessage] = []
+            step_assistant_usage: TokenUsage | None = None
+            last_closed_usage: TokenUsage | None = None
+            msgs_after_closed_usage: list[Message] = []
             try:
                 async for event in loop_iter:
-                    self._tracer.record(self.session_id, event)
-                    if isinstance(event, StepStartEvent):
-                        step_assistant_msg = None
-                        step_tool_msgs = []
-                    elif isinstance(event, AssistantEndEvent):
-                        step_assistant_msg = event.message
-                    elif isinstance(event, ToolEndEvent):
-                        step_tool_msgs.append(ToolMessage.from_result(event.result))
-                    elif isinstance(event, StepEndEvent):
-                        _persist_closed_step(
-                            self._store,
-                            self.session_id,
-                            event.outcome,
-                            step_assistant_msg,
-                            step_tool_msgs,
-                        )
-                        step_assistant_msg = None
-                        step_tool_msgs = []
-                    elif isinstance(event, TurnEndEvent):
+                    if isinstance(event, TurnEndEvent):
                         self._result = event.result
                         if self._memory_manager is not None:
                             new_memories = self._memory_manager.record_turn(
@@ -375,6 +464,93 @@ class TurnStream:
                             )
                             if new_memories:
                                 self._store.append_entries(self.session_id, new_memories)
+
+                        if isinstance(
+                            self._context_builder, WindowContextBuilder
+                        ) and event.result.status in ("completed", "max_steps", "interrupted"):
+                            if last_closed_usage is not None:
+                                cp_usage = last_closed_usage
+                                cp_subseq = msgs_after_closed_usage
+                            else:
+                                cp_usage, cp_subseq = _resolve_calibrated_usage(
+                                    self._store.load_entries(self.session_id),
+                                    self._tracer.read_traces(self.session_id),
+                                )
+                            runner = self._compaction_runner or AdapterCompactionRunner(
+                                self._adapter
+                            )
+                            outcome = await self._context_builder.maybe_compact_after_turn(
+                                self.session_id,
+                                base_system_prompt=effective_base_prompt,
+                                store=self._store,
+                                runner=runner,
+                                tools=tool_definitions,
+                                latest_usage=cp_usage,
+                                subsequent_messages=cp_subseq,
+                                model=self._model,
+                                turn_id=self.turn_id,
+                                step=event.step,
+                            )
+                            if (
+                                outcome.compacted
+                                and outcome.entry is not None
+                                and outcome.event is not None
+                            ):
+                                self._store.append_entry(self.session_id, outcome.entry)
+                                compacted_ev = outcome.event.model_copy(
+                                    update={"turn_id": self.turn_id, "step": event.step}
+                                )
+                                self._tracer.record(self.session_id, compacted_ev)
+                                yield compacted_ev
+
+                        self._tracer.record(self.session_id, event)
+                        yield event
+                        continue
+
+                    self._tracer.record(self.session_id, event)
+                    if isinstance(event, StepStartEvent):
+                        step_assistant_msg = None
+                        step_tool_msgs = []
+                        step_assistant_usage = None
+                    elif isinstance(event, AssistantEndEvent):
+                        step_assistant_msg = event.message
+                        step_assistant_usage = event.usage
+                    elif isinstance(event, ToolEndEvent):
+                        step_tool_msgs.append(ToolMessage.from_result(event.result))
+                    elif isinstance(event, StepEndEvent):
+                        _persist_closed_step(
+                            self._store,
+                            self.session_id,
+                            event.outcome,
+                            step_assistant_msg,
+                            step_tool_msgs,
+                        )
+                        if event.outcome != "error" and step_assistant_msg is not None:
+                            if (
+                                step_assistant_usage is not None
+                                and (
+                                    step_assistant_usage.prompt_tokens
+                                    + step_assistant_usage.completion_tokens
+                                )
+                                > 0
+                            ):
+                                last_closed_usage = step_assistant_usage
+                                msgs_after_closed_usage = list(step_tool_msgs)
+                            elif last_closed_usage is not None:
+                                if step_assistant_msg.tool_calls and len(step_tool_msgs) == len(
+                                    step_assistant_msg.tool_calls
+                                ):
+                                    msgs_after_closed_usage.extend(
+                                        [step_assistant_msg, *step_tool_msgs]
+                                    )
+                                elif not step_tool_msgs and (
+                                    event.outcome == "completed"
+                                    or step_assistant_msg.content != ""
+                                ):
+                                    msgs_after_closed_usage.append(step_assistant_msg)
+                        step_assistant_msg = None
+                        step_tool_msgs = []
+                        step_assistant_usage = None
                     yield event
             finally:
                 await _close_async_iter(loop_iter)
@@ -397,6 +573,7 @@ class AgentHarness:
         memory_manager: MemoryManager | None = None,
         default_permission_policy: ToolPermissionPolicy | None = None,
         default_approval_gate: ToolApprovalGate | None = None,
+        compaction_runner: CompactionRunner | None = None,
     ) -> None:
         self.cwd = Path(cwd).resolve()
         self.config = config or load_config()
@@ -411,7 +588,26 @@ class AgentHarness:
             else (configured_prompt or DEFAULT_SYSTEM_PROMPT)
         )
         self.context_builder: ContextBuilder = (
-            context_builder if context_builder is not None else WindowContextBuilder()
+            context_builder
+            if context_builder is not None
+            else WindowContextBuilder(
+                ContextConfig(
+                    context_window_tokens=self.config.context_window_tokens,
+                    compaction_trigger_ratio=self.config.compaction_trigger_ratio,
+                    compaction_low_watermark_ratio=self.config.compaction_low_watermark_ratio,
+                    compaction_protected_turns=self.config.compaction_protected_turns,
+                    compaction_timeout_s=self.config.compaction_timeout_s,
+                    max_tool_output_chars=self.config.max_tool_output_chars,
+                )
+            )
+        )
+        self.compaction_runner: CompactionRunner = (
+            compaction_runner
+            if compaction_runner is not None
+            else AdapterCompactionRunner(
+                self.adapter,
+                timeout_s=self.config.compaction_timeout_s,
+            )
         )
         self.memory_manager: MemoryManager | None = (
             memory_manager if memory_manager is not None else LightweightMemoryManager()
@@ -534,6 +730,7 @@ class AgentHarness:
             context_window_tokens=getattr(self.config, "context_window_tokens", None),
             seen_sessions=self._seen_sessions,
             last_todos_by_session=self._last_todos_by_session,
+            compaction_runner=self.compaction_runner,
         )
 
     async def run_turn(
