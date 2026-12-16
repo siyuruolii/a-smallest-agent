@@ -23,6 +23,7 @@ from smallest_agent.session.context import (
     ContextConfig,
     WindowContextBuilder,
     build_turn_reminders,
+    detect_previous_turn_abnormality,
     is_post_compaction_boundary,
     previous_turn_mutated_todos,
 )
@@ -388,7 +389,7 @@ class TurnStream:
                     return status, detail
                 return status, None
             return None, None
-        return None, None
+        return detect_previous_turn_abnormality(entries), None
 
     async def _drive(self) -> AsyncIterator[AgentEvent]:
         async with self._lock_provider():

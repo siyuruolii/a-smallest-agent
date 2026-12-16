@@ -720,22 +720,34 @@ async def test_rate_limit_and_multiline_bad_request_are_not_misclassified_as_ove
     assert len(rate_client.completions.calls) == 2
     assert any(isinstance(ev, TextDelta) and "Recovered" in ev.delta for ev in events)
 
-    # Unrelated multiline BadRequest mentioning input + too long must remain BAD_REQUEST.
-    bad_client = _FakeAsyncOpenAI(
-        [
-            _bad_request_error(
-                "Invalid input:\nparameter 'user' is too long (max 64 chars)",
-                body=None,
-                status_code=400,
-            )
-        ]
+    # Unrelated multiline or "input is ..." BadRequests must remain BAD_REQUEST,
+    # while "Input is too long..." classifies as CONTEXT_LENGTH_EXCEEDED.
+    for non_overflow_msg in (
+        "Invalid input:\nparameter 'user' is too long (max 64 chars)",
+        "Invalid request: input is empty",
+    ):
+        bad_client = _FakeAsyncOpenAI(
+            [_bad_request_error(non_overflow_msg, body=None, status_code=400)]
+        )
+        bad_adapter = OpenAIAdapter(
+            settings=AgentConfig(_env_file=None, max_retries=1),
+            client=bad_client,
+            retry_base_delay_s=0.0,
+        )
+        with pytest.raises(ProviderError) as exc_info:
+            async for _ in bad_adapter.stream(LLMRequest(messages=[UserMessage(content="hi")])):
+                pass
+        assert exc_info.value.code == "BAD_REQUEST"
+
+    ok_ov_client = _FakeAsyncOpenAI(
+        [_bad_request_error("Input is too long for this model", body=None, status_code=400)]
     )
-    bad_adapter = OpenAIAdapter(
+    ok_ov_adapter = OpenAIAdapter(
         settings=AgentConfig(_env_file=None, max_retries=1),
-        client=bad_client,
+        client=ok_ov_client,
         retry_base_delay_s=0.0,
     )
-    with pytest.raises(ProviderError) as exc_info:
-        async for _ in bad_adapter.stream(LLMRequest(messages=[UserMessage(content="hi")])):
+    with pytest.raises(ProviderError) as ov_exc:
+        async for _ in ok_ov_adapter.stream(LLMRequest(messages=[UserMessage(content="huge")])):
             pass
-    assert exc_info.value.code == "BAD_REQUEST"
+    assert ov_exc.value.code == "CONTEXT_LENGTH_EXCEEDED"

@@ -145,7 +145,7 @@ _CONTEXT_OVERFLOW_RE = re.compile(
     r"|exceeds the context window"
     r"|exceed(?:s)?\s+(?:the\s+)?(?:context\s+limit|maximum\s+number\s+of\s+tokens)"
     r"|longer than the maximum model length"
-    r"|input\s+(?:is\s+|length\b[^\n.]{0,40}too long|tokens?\b[^\n.]{0,40}too long)",
+    r"|input\s+(?:is\s+too long|(?:length|tokens?)\b[^\n.]{0,40}too long)",
     re.IGNORECASE,
 )
 

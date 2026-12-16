@@ -1351,12 +1351,6 @@ class WindowContextBuilder:
         prior_block = latest_compaction.render_block() if latest_compaction is not None else ""
         active_messages = [m for t in turns for m in t.messages]
         active_wire_messages, _ = _merge_compaction_onto_first_user(active_messages, prior_block)
-        estimated_before = estimate_context_tokens(
-            frozen_system_prompt,
-            tools,
-            active_wire_messages,
-            max_tool_output_chars=self.config.max_tool_output_chars,
-        )
         tokens_before = estimate_calibrated_tokens(
             frozen_system_prompt,
             tools,
