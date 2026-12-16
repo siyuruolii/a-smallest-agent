@@ -7,7 +7,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from pydantic import BaseModel, Field, TypeAdapter
+from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 
 from smallest_agent.types import (
     CompactionEntry,
@@ -178,12 +178,28 @@ class SessionStore:
             session_file = child / "session.jsonl"
             if not session_file.exists():
                 continue
-            for entry in self._read_entries_file(session_file):
-                if isinstance(entry, SessionHeaderEntry):
-                    headers.append(entry)
-                    break
+            header = self._read_header_from_file(session_file)
+            if header is not None:
+                headers.append(header)
         headers.sort(key=lambda h: (h.created_at, h.session_id), reverse=True)
         return headers
+
+    def _read_header_from_file(self, path: Path) -> SessionHeaderEntry | None:
+        try:
+            with path.open("r", encoding="utf-8") as f:
+                for line in f:
+                    raw = line.strip()
+                    if not raw:
+                        continue
+                    try:
+                        entry = _SESSION_ENTRY_ADAPTER.validate_json(raw)
+                    except (ValidationError, ValueError):
+                        continue
+                    if isinstance(entry, SessionHeaderEntry):
+                        return entry
+        except (OSError, UnicodeDecodeError):
+            return None
+        return None
 
     def _read_entries_file(self, path: Path) -> list[SessionEntry]:
         entries: list[SessionEntry] = []
@@ -192,7 +208,10 @@ class SessionStore:
                 raw = line.strip()
                 if not raw:
                     continue
-                entries.append(_SESSION_ENTRY_ADAPTER.validate_json(raw))
+                try:
+                    entries.append(_SESSION_ENTRY_ADAPTER.validate_json(raw))
+                except (ValidationError, ValueError):
+                    continue
         return entries
 
     def load_entries(self, session_id: str) -> list[SessionEntry]:

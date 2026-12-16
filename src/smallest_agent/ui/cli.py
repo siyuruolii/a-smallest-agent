@@ -11,6 +11,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import TextIO
 
+from pydantic import ValidationError
+
 from smallest_agent.config import load_config
 from smallest_agent.harness import AgentHarness, TurnStream
 from smallest_agent.types import (
@@ -31,6 +33,7 @@ from smallest_agent.types import (
 )
 from smallest_agent.ui._demo import create_demo_adapter
 from smallest_agent.ui.errors import (
+    error_info_from_exception,
     format_compaction_entry_chat_divider,
     format_user_error,
 )
@@ -370,17 +373,24 @@ async def run_cli(
     on_stream: Callable[[TurnStream], None] | None = None,
 ) -> int:
     """Run the thin async CLI REPL until `/exit`, `/quit`, or EOF."""
-    resolved_harness = harness if harness is not None else build_harness(cwd=cwd, demo=demo)
     target_stream = output_stream if output_stream is not None else sys.stdout
     write = output_writer if output_writer is not None else _make_stream_writer(target_stream)
     read_line = input_reader if input_reader is not None else _default_input_reader
     use_ansi = bool(output_writer is None and getattr(target_stream, "isatty", lambda: False)())
 
-    current_session_id = _resolve_initial_session(
-        resolved_harness,
-        session_id=session_id,
-        title=title,
-    )
+    try:
+        resolved_harness = harness if harness is not None else build_harness(cwd=cwd, demo=demo)
+        current_session_id = _resolve_initial_session(
+            resolved_harness,
+            session_id=session_id,
+            title=title,
+        )
+    except Exception as exc:
+        default_code = "CONFIG_ERROR" if isinstance(exc, (ValidationError, ValueError)) else "INTERNAL_ERROR"
+        err = error_info_from_exception(exc, default_code=default_code)
+        write(f"[error] {format_user_error(err)}\n")
+        return 1
+
     mode_tag = " [demo]" if demo else ""
     write(
         f"smallest-agent CLI{mode_tag} | session={current_session_id} | "
@@ -403,20 +413,27 @@ async def run_cli(
             continue
 
         if stripped.startswith("/"):
-            current_session_id, should_exit = _handle_command(
-                stripped,
-                resolved_harness,
-                current_session_id,
-                write,
-            )
+            try:
+                current_session_id, should_exit = _handle_command(
+                    stripped,
+                    resolved_harness,
+                    current_session_id,
+                    write,
+                )
+            except Exception as exc:
+                write(f"[error] {format_user_error(error_info_from_exception(exc))}\n")
+                continue
             if should_exit:
                 return 0
             continue
 
-        stream = resolved_harness.stream_turn(current_session_id, stripped)
-        if on_stream is not None:
-            on_stream(stream)
-        await stream_cli_turn(stream, write, use_ansi=use_ansi)
+        try:
+            stream = resolved_harness.stream_turn(current_session_id, stripped)
+            if on_stream is not None:
+                on_stream(stream)
+            await stream_cli_turn(stream, write, use_ansi=use_ansi)
+        except Exception as exc:
+            write(f"[error] {format_user_error(error_info_from_exception(exc))}\n")
 
 
 def _build_arg_parser() -> argparse.ArgumentParser:
@@ -438,14 +455,22 @@ def _build_arg_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     """Sync CLI entry point."""
     args = _build_arg_parser().parse_args(argv)
-    return asyncio.run(
-        run_cli(
-            cwd=args.cwd,
-            session_id=args.session,
-            title=args.title,
-            demo=args.demo,
+    try:
+        return asyncio.run(
+            run_cli(
+                cwd=args.cwd,
+                session_id=args.session,
+                title=args.title,
+                demo=args.demo,
+            )
         )
-    )
+    except KeyboardInterrupt:
+        return 130
+    except Exception as exc:
+        default_code = "CONFIG_ERROR" if isinstance(exc, (ValidationError, ValueError)) else "INTERNAL_ERROR"
+        err = error_info_from_exception(exc, default_code=default_code)
+        sys.stderr.write(f"[error] {format_user_error(err)}\n")
+        return 1
 
 
 if __name__ == "__main__":

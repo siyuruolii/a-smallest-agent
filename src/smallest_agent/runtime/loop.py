@@ -372,7 +372,24 @@ def _prepare_tool_execution(
         )
         return tool, None, None, result
 
-    decision = policy.check(tool, validated_args, tool_ctx)
+    try:
+        decision = policy.check(tool, validated_args, tool_ctx)
+    except Exception as exc:
+        return (
+            tool,
+            validated_args,
+            "DENY",
+            ToolResult(
+                tool_call_id=call.id,
+                tool_name=call.name,
+                ok=False,
+                output="",
+                error_code="PERMISSION_DENIED",
+                error=f"Permission policy failed for tool '{call.name}': {exc}",
+                hint="Choose an allowed read-only tool or adjust request.",
+                duration_ms=_elapsed_ms(tool_t0),
+            ),
+        )
     if decision not in ("ALLOW", "ASK"):
         return (
             tool,
@@ -476,8 +493,9 @@ async def run_loop(
         stream_cancelled = False
         provider_error: ProviderError | None = None
 
-        stream_iter = adapter.stream(req)
+        stream_iter: AsyncIterator[Any] | None = None
         try:
+            stream_iter = adapter.stream(req)
             while True:
                 item = await _next_stream_item(stream_iter, cancel)
                 if item is _CANCELLED_SENTINEL:
@@ -510,10 +528,20 @@ async def run_loop(
                 elif isinstance(item, AssistantDone):
                     done_event = item
                     break
+        except asyncio.CancelledError:
+            raise
         except ProviderError as exc:
             provider_error = exc
+        except Exception as exc:
+            provider_error = ProviderError(
+                code="INTERNAL_ERROR",
+                message=str(exc) or type(exc).__name__,
+                retryable=False,
+                partial=bool(partial_text_parts or partial_thought_parts),
+            )
         finally:
-            await _close_async_iter(stream_iter)
+            if stream_iter is not None:
+                await _close_async_iter(stream_iter)
 
         # Checkpoint 2 convergence: cancelled mid-stream (discard incomplete tool_calls)
         if stream_cancelled:
