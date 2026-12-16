@@ -9,16 +9,17 @@ from pathlib import Path
 from typing import Any, Protocol
 from weakref import WeakKeyDictionary
 
-from pydantic import BaseModel, Field
-
 from smallest_agent.config import AgentConfig, load_config
 from smallest_agent.llm.base import ProviderAdapter
+from smallest_agent.llm.openai_adapter import OpenAIAdapter
 from smallest_agent.runtime.loop import (
     ToolApprovalGate,
     ToolPermissionPolicy,
     run_loop,
 )
 from smallest_agent.runtime.tracer import Tracer, TraceRecord
+from smallest_agent.session.context import WindowContextBuilder
+from smallest_agent.session.memory import LightweightMemoryManager
 from smallest_agent.session.store import SessionStore
 from smallest_agent.tools import ToolRegistry, build_default_registry
 from smallest_agent.types import (
@@ -28,6 +29,7 @@ from smallest_agent.types import (
     AssistantMessage,
     CancelToken,
     CompactionEntry,
+    ContextSnapshot,
     MemoryEntry,
     Message,
     MessageEntry,
@@ -52,15 +54,6 @@ DEFAULT_SYSTEM_PROMPT = (
     "Use the available tools when needed, inspect tool results carefully, "
     "and answer directly once you have enough information."
 )
-
-
-class ContextSnapshot(BaseModel, frozen=True):
-    """Assembled prompt/history inputs produced by a `ContextBuilder` for one turn."""
-
-    system_prompt: str
-    history: list[Message] = Field(default_factory=list)
-    recalled_memories: list[str] = Field(default_factory=list)
-    pending_entries: list[SessionEntry] = Field(default_factory=list)
 
 
 class ContextBuilder(Protocol):
@@ -96,27 +89,6 @@ class MemoryManager(Protocol):
         user_input: str,
         store: SessionStore,
     ) -> list[MemoryEntry]: ...
-
-
-class _DefaultContextBuilder:
-    """Slice 5 context builder using raw protocol-validated `SessionStore` history."""
-
-    def build(
-        self,
-        session_id: str,
-        user_input: str,
-        *,
-        base_system_prompt: str,
-        store: SessionStore,
-        recalled_memories: Sequence[MemoryEntry] = (),
-    ) -> ContextSnapshot:
-        del user_input
-        history = store.rebuild_messages(session_id)
-        return ContextSnapshot(
-            system_prompt=base_system_prompt,
-            history=history,
-            recalled_memories=[entry.content for entry in recalled_memories],
-        )
 
 
 async def _close_async_iter(aiter: AsyncIterator[Any]) -> None:
@@ -359,8 +331,12 @@ class AgentHarness:
             if system_prompt is not None
             else (configured_prompt or DEFAULT_SYSTEM_PROMPT)
         )
-        self.context_builder: ContextBuilder = context_builder or _DefaultContextBuilder()
-        self.memory_manager = memory_manager
+        self.context_builder: ContextBuilder = (
+            context_builder if context_builder is not None else WindowContextBuilder()
+        )
+        self.memory_manager: MemoryManager | None = (
+            memory_manager if memory_manager is not None else LightweightMemoryManager()
+        )
         self.default_permission_policy = default_permission_policy
         self.default_approval_gate = default_approval_gate
         self._locks_by_loop: WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, asyncio.Lock]] = (
@@ -379,6 +355,23 @@ class AgentHarness:
             loop_locks[session_id] = lock
         return lock
 
+    @classmethod
+    def from_config(
+        cls,
+        config: AgentConfig | None = None,
+        *,
+        cwd: Path | None = None,
+        adapter: ProviderAdapter | None = None,
+        **kwargs: Any,
+    ) -> AgentHarness:
+        """Instantiate `AgentHarness` from `AgentConfig`, defaulting to `OpenAIAdapter(config)`."""
+        resolved_config = config if config is not None else load_config()
+        resolved_cwd = Path.cwd() if cwd is None else Path(cwd)
+        resolved_adapter: ProviderAdapter = (
+            adapter if adapter is not None else OpenAIAdapter(resolved_config)
+        )
+        return cls(resolved_cwd, resolved_adapter, config=resolved_config, **kwargs)
+
     def create_session(self, title: str = "", session_id: str | None = None) -> SessionHeaderEntry:
         """Create a new persisted session."""
         return self.store.create_session(title=title, session_id=session_id)
@@ -395,6 +388,18 @@ class AgentHarness:
     ) -> list[MessageEntry | CompactionEntry]:
         """Return UI-filtered chat history for `session_id`."""
         return self.store.get_chat_history(session_id, include_compaction=include_compaction)
+
+    def get_entries(self, session_id: str) -> list[SessionEntry]:
+        """Return all persisted `SessionEntry` records for `session_id`."""
+        return self.store.load_entries(session_id)
+
+    def get_memories(self, session_id: str) -> list[MemoryEntry]:
+        """Return all persisted `MemoryEntry` records for `session_id`."""
+        return [
+            entry
+            for entry in self.store.load_entries(session_id)
+            if isinstance(entry, MemoryEntry)
+        ]
 
     def read_traces(self, session_id: str) -> list[TraceRecord]:
         """Read persisted runtime trace records for `session_id`."""

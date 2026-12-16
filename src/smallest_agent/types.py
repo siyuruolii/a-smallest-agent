@@ -130,6 +130,7 @@ class ToolMessage(BaseModel, frozen=True):
     hint: str | None = None
     interrupted: bool = False
     pruned: bool = False
+    metadata: dict[str, Any] = Field(default_factory=dict)
     timestamp: datetime = Field(default_factory=utc_now)
 
     @classmethod
@@ -144,6 +145,7 @@ class ToolMessage(BaseModel, frozen=True):
             error=result.error,
             hint=result.hint,
             interrupted=result.interrupted,
+            metadata=dict(result.metadata),
         )
 
     def to_llm_content(self, max_chars: int | None = None) -> str:
@@ -157,6 +159,7 @@ class ToolMessage(BaseModel, frozen=True):
             error=self.error,
             hint=self.hint,
             interrupted=self.interrupted,
+            metadata=dict(self.metadata),
         ).to_llm_content(max_chars=max_chars)
 
 
@@ -470,3 +473,12 @@ SessionEntry = Annotated[
     SessionHeaderEntry | MessageEntry | CompactionEntry | MemoryEntry,
     Field(discriminator="type"),
 ]
+
+
+class ContextSnapshot(BaseModel, frozen=True):
+    """Assembled prompt/history inputs produced by a `ContextBuilder` for one turn."""
+
+    system_prompt: str
+    history: list[Message] = Field(default_factory=list)
+    recalled_memories: list[str] = Field(default_factory=list)
+    pending_entries: list[SessionEntry] = Field(default_factory=list)
