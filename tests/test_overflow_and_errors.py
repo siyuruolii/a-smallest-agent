@@ -491,3 +491,67 @@ async def test_tui_and_cli_render_overflow_failure_and_compaction_events(tmp_pat
     cli_ok_rendered = "".join(outputs_ok)
     assert "[compacted] mode=structured trigger=context_overflow" in cli_ok_rendered
     assert "[assistant] CLI recovered." in cli_ok_rendered
+
+
+async def test_overflow_forced_compaction_scales_provider_usage_and_rejects_raw_bloat(
+    tmp_path: Path,
+) -> None:
+    store = SessionStore(tmp_path)
+    store.create_session("s_scale", system_prompt="Sys")
+    store.append_entries(
+        "s_scale",
+        [
+            MessageEntry(message=UserMessage(content="中文历史问题 " + ("甲" * 120))),
+            MessageEntry(message=AssistantMessage(content="中文历史回答 " + ("乙" * 120))),
+            MessageEntry(message=UserMessage(content="当前问题")),
+        ],
+    )
+    user_entry_id = store.load_entries("s_scale")[-1].entry_id
+
+    # With 9 default tools (~2490 heuristic tokens), uncalibrated raw_after is ~2650.
+    # Provider reported a much smaller calibrated usage (2200 tokens) on the prior turn.
+    from smallest_agent.tools import build_default_registry
+
+    tools = build_default_registry().definitions()
+    builder = WindowContextBuilder(
+        ContextConfig(
+            context_window_tokens=8000,
+            compaction_trigger_ratio=0.75,
+            compaction_protected_turns=2,
+        )
+    )
+
+    class _Runner:
+        def __init__(self, text: str) -> None:
+            self.text = text
+
+        async def compact(self, _req: LLMRequest) -> str:
+            return self.text
+
+    # Genuine reduction (estimated_before > raw_after) MUST succeed on scaled tokens_after.
+    outcome_ok = await builder.force_compact_on_overflow(
+        "s_scale",
+        base_system_prompt="Sys",
+        store=store,
+        runner=_Runner(_structured_summary("Concise.")),
+        current_turn_user_entry_id=user_entry_id,
+        tools=tools,
+        latest_usage=TokenUsage(prompt_tokens=2100, completion_tokens=100, total_tokens=2200),
+    )
+    assert outcome_ok.compacted is True
+    assert outcome_ok.entry is not None
+    assert outcome_ok.entry.tokens_before >= 2200
+    assert outcome_ok.entry.tokens_after < outcome_ok.entry.tokens_before
+
+    # Bloated summary (raw_after >= estimated_before) MUST still be rejected even if scaled < limit.
+    outcome_bloat = await builder.force_compact_on_overflow(
+        "s_scale",
+        base_system_prompt="Sys",
+        store=store,
+        runner=_Runner(_structured_summary("Bloated " + ("Z" * 3000))),
+        current_turn_user_entry_id=user_entry_id,
+        tools=tools,
+        latest_usage=TokenUsage(prompt_tokens=5000, completion_tokens=100, total_tokens=5100),
+    )
+    assert outcome_bloat.compacted is False
+    assert "insufficient token reduction" in (outcome_bloat.error_reason or "")

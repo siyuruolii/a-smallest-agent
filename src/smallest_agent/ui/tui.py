@@ -44,8 +44,21 @@ class SessionListItem(ListItem):
     """ListView item representing a persisted agent session."""
 
     def __init__(self, session_id: str, label_text: str) -> None:
-        super().__init__(Label(label_text))
+        super().__init__(Label(label_text, markup=False))
         self.session_id = session_id
+
+
+def _write_active_compaction_to_inspector(inspector_log: RichLog, comp: CompactionEntry) -> None:
+    inspector_log.write(
+        f"[compaction:active] mode={comp.mode} trigger={comp.trigger} "
+        f"rev={comp.revision} turns={comp.compacted_turns} "
+        f"tokens={comp.tokens_before}->{comp.tokens_after}"
+    )
+    if comp.summary.strip():
+        inspector_log.write(comp.summary.strip())
+    facts_block = comp.deterministic_facts.render()
+    if facts_block:
+        inspector_log.write(facts_block)
 
 
 def _format_ctx_pct(usage_ratio: float) -> int:
@@ -182,16 +195,20 @@ class SmallestAgentApp(App[None]):
             with Vertical(id="chat-pane"):
                 yield Static("Chat", classes="pane-title")
                 yield RichLog(id="chat-log", wrap=True, highlight=False, markup=False)
-                yield Static("", id="streaming-preview")
-                yield Static("Status: Ready", id="status-bar")
+                yield Static("", id="streaming-preview", markup=False)
+                yield Static("Status: Ready", id="status-bar", markup=False)
                 with Horizontal(id="input-bar"):
                     yield Input(placeholder="Message agent...", id="chat-input")
                     yield Button("Send", id="send-btn", variant="success")
                     yield Button("Stop", id="stop-btn", variant="error")
             with Vertical(id="inspector-pane"):
                 yield Static("Inspector", classes="pane-title")
-                yield Static("Ctx: 0% | Compactions: 0 | Todos: 0 open | Memories: 0 | Traces: 0", id="inspector-summary")
-                yield Static("", id="inspector-thought")
+                yield Static(
+                    "Ctx: 0% | Compactions: 0 | Todos: 0 open | Memories: 0 | Traces: 0",
+                    id="inspector-summary",
+                    markup=False,
+                )
+                yield Static("", id="inspector-thought", markup=False)
                 yield RichLog(id="inspector-log", wrap=True, highlight=False, markup=False)
         yield Footer()
 
@@ -270,7 +287,7 @@ class SmallestAgentApp(App[None]):
         pending_error: ErrorInfo | None = None
         for entry in self.harness.get_chat_history(session_id, include_compaction=True):
             if isinstance(entry, CompactionEntry):
-                if pending_error is not None:
+                if pending_error is not None and entry.trigger != "context_overflow":
                     chat_log.write(f"[Error] {format_user_error(pending_error)}")
                     pending_error = None
                 chat_log.write(format_compaction_entry_chat_divider(entry))
@@ -307,17 +324,7 @@ class SmallestAgentApp(App[None]):
         self._update_inspector_summary(session_id, state=state)
 
         if state.active_compaction is not None:
-            comp = state.active_compaction
-            inspector_log.write(
-                f"[compaction:active] mode={comp.mode} trigger={comp.trigger} "
-                f"rev={comp.revision} turns={comp.compacted_turns} "
-                f"tokens={comp.tokens_before}->{comp.tokens_after}"
-            )
-            if comp.summary.strip():
-                inspector_log.write(comp.summary.strip())
-            facts_block = comp.deterministic_facts.render()
-            if facts_block:
-                inspector_log.write(facts_block)
+            _write_active_compaction_to_inspector(inspector_log, state.active_compaction)
 
         for todo in state.todos:
             tid = str(todo.get("id") or "?")
@@ -446,6 +453,7 @@ class SmallestAgentApp(App[None]):
         text_buf = ""
         saw_thought_delta = False
         saw_text_delta = False
+        summary_updated_on_end = False
 
         try:
             async for event in stream:
@@ -497,6 +505,10 @@ class SmallestAgentApp(App[None]):
                         state = self.harness.get_session_state(session_id)
                         chat_log.write(format_compaction_chat_divider(event))
                         inspector_log.write(format_compaction_inspector_line(event))
+                        if state.active_compaction is not None:
+                            _write_active_compaction_to_inspector(
+                                inspector_log, state.active_compaction
+                            )
                         self._render_status_bar(session_id, "Running (compacted)", state=state)
                         self._update_inspector_summary(session_id, state=state)
                 elif isinstance(event, TurnEndEvent):
@@ -520,10 +532,11 @@ class SmallestAgentApp(App[None]):
                                 state=state,
                             )
                         self._update_inspector_summary(session_id, state=state)
+                        summary_updated_on_end = True
         finally:
             await stream.aclose()
             self._active_streams.pop(session_id, None)
-            if session_id == self.current_session_id:
+            if session_id == self.current_session_id and not summary_updated_on_end:
                 self._update_inspector_summary(session_id)
 
 

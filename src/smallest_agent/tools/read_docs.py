@@ -168,6 +168,13 @@ class ListDocsTool(AgentTool[ListDocsArgs]):
             args.subdir,
             deny_hint="Pass a relative directory inside the workspace, such as '.' or 'docs'.",
         )
+        rel_target = target_dir.relative_to(root)
+        if rel_target != Path(".") and _is_blocked_relative_path(rel_target):
+            raise ToolExecutionError(
+                "ACCESS_DENIED",
+                f"Access denied: '{rel_target.as_posix()}' is inside an ignored or sensitive path.",
+                hint="Pass subdir='.' or a non-ignored workspace directory to list_docs.",
+            )
         if not target_dir.exists():
             raise ToolExecutionError(
                 "NOT_FOUND",
@@ -184,29 +191,35 @@ class ListDocsTool(AgentTool[ListDocsArgs]):
         collected: list[str] = []
         for dirpath, dirnames, filenames in os.walk(target_dir, followlinks=False):
             current_dir = Path(dirpath)
-            # Prune ignored directories and symlinks escaping the workspace before descending.
+            # Prune ignored/sensitive directories and escaping or blocked symlinks before descending.
             kept_dirs: list[str] = []
             for dname in sorted(dirnames):
-                if dname in _IGNORED_DIRS:
-                    continue
                 sub = current_dir / dname
+                if _is_blocked_relative_path(sub.relative_to(root)):
+                    continue
                 try:
-                    if sub.is_symlink() and not sub.resolve().is_relative_to(root):
-                        continue
+                    if sub.is_symlink():
+                        resolved_sub = sub.resolve()
+                        if not resolved_sub.is_relative_to(root) or _is_blocked_relative_path(
+                            resolved_sub.relative_to(root)
+                        ):
+                            continue
                 except (OSError, ValueError):
                     continue
                 kept_dirs.append(dname)
             dirnames[:] = kept_dirs
 
             for fname in sorted(filenames):
-                if _is_sensitive_env_name(fname):
-                    continue
                 fpath = current_dir / fname
+                if _is_blocked_relative_path(fpath.relative_to(root)):
+                    continue
                 try:
                     resolved_file = fpath.resolve()
                 except (OSError, ValueError):
                     continue
-                if not resolved_file.is_relative_to(root):
+                if not resolved_file.is_relative_to(root) or _is_blocked_relative_path(
+                    resolved_file.relative_to(root)
+                ):
                     continue
                 collected.append(fpath.relative_to(root).as_posix())
 

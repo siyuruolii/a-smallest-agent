@@ -741,3 +741,122 @@ def test_session_layer_has_zero_upward_imports() -> None:
                 assert not node.module.startswith(forbidden), (
                     f"{py_file.name} must not import {node.module}"
                 )
+
+
+async def test_interrupted_turn_skips_between_turn_compaction(tmp_path: Path) -> None:
+    cfg = load_config(
+        openai_api_key="sk-test",
+        context_window_tokens=1000,
+        compaction_trigger_ratio=0.75,
+        compaction_low_watermark_ratio=0.50,
+        compaction_protected_turns=2,
+    )
+    compaction_calls = 0
+
+    class _CountingRunner:
+        async def compact(self, _req: LLMRequest) -> str:
+            nonlocal compaction_calls
+            compaction_calls += 1
+            return _valid_summary("Should not run")
+
+    from smallest_agent.types import TextDelta
+
+    async def _slow_stream(_req: LLMRequest):  # type: ignore[no-untyped-def]
+        yield TextDelta(delta="Partial answer before cancel...")
+        await asyncio.sleep(0.5)
+        yield AssistantDone(
+            text="Never reached",
+            finish_reason="stop",
+            usage=TokenUsage(prompt_tokens=900, completion_tokens=20, total_tokens=920),
+        )
+
+    class _SlowAdapter:
+        def stream(self, req: LLMRequest):  # type: ignore[no-untyped-def]
+            return _slow_stream(req)
+
+    store = SessionStore(tmp_path)
+    store.create_session("s_int", system_prompt="Sys")
+    store.append_entries(
+        "s_int",
+        [
+            MessageEntry(message=UserMessage(content="U1 " + ("A" * 1600))),
+            MessageEntry(message=AssistantMessage(content="A1 " + ("B" * 1600))),
+        ],
+    )
+    harness = AgentHarness(
+        tmp_path,
+        _SlowAdapter(),  # type: ignore[arg-type]
+        config=cfg,
+        store=store,
+        compaction_runner=_CountingRunner(),
+    )
+    stream = harness.stream_turn("s_int", "Trigger interrupt at >= 75%")
+    events = []
+    async for ev in stream:
+        events.append(ev)
+        if ev.type == "text_delta":
+            stream.cancel("用户中断")
+
+    assert stream.result is not None
+    assert stream.result.status == "interrupted"
+    assert compaction_calls == 0
+    assert not any(isinstance(e, ContextCompactedEvent) for e in events)
+    assert not any(isinstance(e, CompactionEntry) for e in harness.get_entries("s_int"))
+
+
+def test_extract_deterministic_facts_preserves_chronological_todo_order_across_revisions() -> None:
+    # Rev 1 compacts T1 before T2/T3 (where todo_1 was added and completed) are compacted.
+    rev1_entries = [
+        MessageEntry(message=UserMessage(content="General question in T1")),
+        MessageEntry(message=AssistantMessage(content="General answer in T1")),
+    ]
+    current_todos = [{"id": "todo_1", "title": "Fix bug", "status": "done"}]
+    facts1 = extract_deterministic_facts(None, rev1_entries, current_todos=current_todos)
+    assert facts1.todo_refs == []
+
+    # Rev 2 compacts T2 (todo_add -> open) and reconciles against current_todos (done).
+    rev2_entries = [
+        MessageEntry(
+            message=ToolMessage(
+                tool_call_id="c_add",
+                tool_name="todo_add",
+                output="Added todo todo_1: Fix bug",
+                ok=True,
+                metadata={"todo_id": "todo_1", "title": "Fix bug", "status": "open"},
+            )
+        )
+    ]
+    facts2 = extract_deterministic_facts(facts1, rev2_entries, current_todos=current_todos)
+    assert facts2.todo_refs == ["todo_1 [open -> done]: Fix bug"]
+
+
+async def test_k1_compaction_next_turn_keeps_turn_result_user_message_pure(tmp_path: Path) -> None:
+    cfg = load_config(
+        openai_api_key="sk-test",
+        context_window_tokens=8000,
+        compaction_trigger_ratio=0.75,
+        compaction_low_watermark_ratio=0.50,
+        compaction_protected_turns=2,
+    )
+    adapter = FakeAdapter(
+        steps=[
+            AssistantDone(
+                text="Huge turn 1",
+                finish_reason="stop",
+                usage=TokenUsage(prompt_tokens=5960, completion_tokens=40, total_tokens=6000),
+            ),
+            AssistantDone(text=_valid_summary("Single-turn checkpoint"), finish_reason="stop"),
+            AssistantDone(text="Clean reply 2", finish_reason="stop"),
+        ]
+    )
+    harness = AgentHarness(tmp_path, adapter, config=cfg, system_prompt="Sys")
+    res1, _ = await harness.run_turn("s_k1_pure", "Turn 1")
+    assert res1.status == "completed"
+
+    res2, _ = await harness.run_turn("s_k1_pure", "Turn 2 pure input")
+    assert res2.status == "completed"
+    assert isinstance(res2.new_messages[0], UserMessage)
+    assert res2.new_messages[0].content == "Turn 2 pure input"
+    assert "<compaction_summary>" not in res2.new_messages[0].content
+    # Wire request still carried the merged compaction summary!
+    assert "<compaction_summary>" in adapter.requests[-1].messages[0].content  # type: ignore[union-attr]

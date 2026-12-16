@@ -222,6 +222,18 @@ def estimate_calibrated_tokens(
     )
 
 
+def _scale_post_compaction_tokens(
+    raw_after: int,
+    *,
+    estimated_before: int,
+    tokens_before: int,
+) -> int:
+    """Project `raw_after` onto the provider-calibrated `tokens_before` scale when applicable."""
+    if estimated_before > 0 and 0 < tokens_before < estimated_before:
+        return max(1, round(raw_after * (tokens_before / estimated_before)))
+    return raw_after
+
+
 def _collapse_whitespace(text: str) -> str:
     return " ".join(text.split())
 
@@ -445,11 +457,11 @@ def extract_deterministic_facts(
 
     for item in current_todos:
         tid = str(item.get("id") or "").strip()
-        if not tid:
+        if not tid or tid not in todo_states:
             continue
         cur_status = str(item.get("status") or "").strip()
         cur_title = str(item.get("title") or "").strip()
-        if tid in todo_states and todo_states[tid] and todo_states[tid][-1] == "deleted":
+        if todo_states[tid] and todo_states[tid][-1] == "deleted":
             continue
         _record_todo_state(tid, cur_status, cur_title)
 
@@ -735,6 +747,8 @@ class WindowContextBuilder:
         tools: Sequence[ToolDefinition] = (),
         latest_usage: TokenUsage | None = None,
         subsequent_messages: Sequence[Message] = (),
+        previous_turn_status: str | None = None,
+        previous_turn_error: str | None = None,
     ) -> ContextSnapshot:
         """Deterministically reconstruct active window without triggering LLM compaction."""
         entries = store.load_entries(session_id)
@@ -758,14 +772,19 @@ class WindowContextBuilder:
             or (prev_todos is None and not is_resume and bool(todos))
         )
         post_compaction = is_post_compaction_boundary(entries)
-        prev_status = detect_previous_turn_abnormality(entries)
+        resolved_prev_status = (
+            previous_turn_status
+            if previous_turn_status is not None
+            else detect_previous_turn_abnormality(entries)
+        )
         reminders = build_turn_reminders(
             recalled_memories=recalled_memories,
             todos=todos,
             todos_changed=todos_changed,
             is_resume=is_resume,
             post_compaction=post_compaction,
-            previous_turn_status=prev_status,
+            previous_turn_status=resolved_prev_status,
+            previous_turn_error=previous_turn_error,
             sliding_window_compaction=latest_compaction,
         )
         self._seen_sessions.add(session_id)
@@ -808,6 +827,58 @@ class WindowContextBuilder:
             compaction_event=None,
         )
 
+    def inspect_active_window(
+        self,
+        session_id: str,
+        *,
+        base_system_prompt: str,
+        store: SessionStore,
+        tools: Sequence[ToolDefinition] = (),
+        latest_usage: TokenUsage | None = None,
+        subsequent_messages: Sequence[Message] = (),
+    ) -> ContextSnapshot:
+        """Read-only snapshot of active window and calibrated usage without mutating session state."""
+        entries = store.load_entries(session_id)
+        frozen_system_prompt = _resolve_frozen_system_prompt(entries, base_system_prompt)
+        latest_compaction, _, active_entries = _slice_active_after_compaction(entries)
+        history: list[Message] = [entry.message for entry in active_entries]
+        compaction_block = latest_compaction.render_block() if latest_compaction is not None else ""
+        history, remaining_compaction_block = _merge_compaction_onto_first_user(
+            history, compaction_block
+        )
+        validate_protocol_sequence(history)
+
+        if not entries:
+            estimated_tokens = 0
+        else:
+            eval_messages = (
+                [UserMessage(content=remaining_compaction_block), *history]
+                if remaining_compaction_block
+                else history
+            )
+            estimated_tokens = estimate_calibrated_tokens(
+                frozen_system_prompt,
+                tools,
+                eval_messages,
+                latest_usage=latest_usage,
+                subsequent_messages=subsequent_messages,
+                max_tool_output_chars=self.config.max_tool_output_chars,
+            )
+        usage_ratio = (
+            estimated_tokens / self.config.context_window_tokens
+            if self.config.context_window_tokens > 0
+            else 0.0
+        )
+        return ContextSnapshot(
+            system_prompt=frozen_system_prompt,
+            history=history,
+            compaction_block=remaining_compaction_block,
+            estimated_tokens=estimated_tokens,
+            context_window_tokens=self.config.context_window_tokens,
+            usage_ratio=usage_ratio,
+            active_compaction=latest_compaction,
+        )
+
     def rebuild_active_window(
         self,
         session_id: str,
@@ -838,6 +909,7 @@ class WindowContextBuilder:
         revision: int,
         has_prior_summary: bool,
         tokens_before: int,
+        estimated_before: int,
         token_limit: int,
         compacted_turns: Sequence[_AtomicTurn],
         kept_messages: Sequence[Message],
@@ -915,20 +987,31 @@ class WindowContextBuilder:
         )
         if rem_block:
             post_msgs = [UserMessage(content=rem_block), *post_msgs]
-        tokens_after = estimate_context_tokens(
+        raw_after = estimate_context_tokens(
             frozen_system_prompt,
             tools,
             post_msgs,
             max_tool_output_chars=self.config.max_tool_output_chars,
+        )
+        tokens_after = _scale_post_compaction_tokens(
+            raw_after,
+            estimated_before=estimated_before,
+            tokens_before=tokens_before,
         )
         validation_err = _validate_structured_summary(
             cleaned_summary,
             tokens_after=tokens_after,
             token_limit=token_limit,
         )
+        if validation_err is None and trigger == "context_overflow" and estimated_before > 0:
+            if raw_after >= estimated_before:
+                validation_err = (
+                    f"insufficient token reduction on overflow "
+                    f"(estimated_after={raw_after} >= estimated_before={estimated_before})"
+                )
         if validation_err is not None:
             can_shrink_kept = (
-                tokens_after >= token_limit
+                validation_err.startswith("insufficient token reduction")
                 and bool(cleaned_summary)
                 and all(heading in cleaned_summary for heading in REQUIRED_COMPACTION_HEADINGS)
             )
@@ -976,6 +1059,12 @@ class WindowContextBuilder:
         prior_block = latest_compaction.render_block() if latest_compaction is not None else ""
         active_messages = [m for t in turns for m in t.messages]
         active_wire_messages, _ = _merge_compaction_onto_first_user(active_messages, prior_block)
+        estimated_before = estimate_context_tokens(
+            frozen_system_prompt,
+            tools,
+            active_wire_messages,
+            max_tool_output_chars=self.config.max_tool_output_chars,
+        )
         tokens_before = estimate_calibrated_tokens(
             frozen_system_prompt,
             tools,
@@ -1026,6 +1115,7 @@ class WindowContextBuilder:
             revision=revision,
             has_prior_summary=has_prior_summary,
             tokens_before=tokens_before,
+            estimated_before=estimated_before,
             token_limit=token_limit,
             compacted_turns=compacted_turns,
             kept_messages=kept_messages,
@@ -1059,11 +1149,16 @@ class WindowContextBuilder:
             sw_post_msgs, sw_rem = _merge_compaction_onto_first_user(sw_kept_msgs, sw_block)
             if sw_rem:
                 sw_post_msgs = [UserMessage(content=sw_rem), *sw_post_msgs]
-            sw_tokens_after = estimate_context_tokens(
+            sw_raw_after = estimate_context_tokens(
                 frozen_system_prompt,
                 tools,
                 sw_post_msgs,
                 max_tool_output_chars=self.config.max_tool_output_chars,
+            )
+            sw_tokens_after = _scale_post_compaction_tokens(
+                sw_raw_after,
+                estimated_before=estimated_before,
+                tokens_before=tokens_before,
             )
             if sw_tokens_after <= low_target:
                 break
@@ -1148,6 +1243,12 @@ class WindowContextBuilder:
         current_turn_messages = [e.message for e in current_turn_entries]
         all_active_messages = [m for t in prior_turns for m in t.messages] + current_turn_messages
         all_active_wire, _ = _merge_compaction_onto_first_user(all_active_messages, prior_block)
+        estimated_before = estimate_context_tokens(
+            frozen_system_prompt,
+            tools,
+            all_active_wire,
+            max_tool_output_chars=self.config.max_tool_output_chars,
+        )
         tokens_before = estimate_calibrated_tokens(
             frozen_system_prompt,
             tools,
@@ -1205,6 +1306,7 @@ class WindowContextBuilder:
                 revision=revision,
                 has_prior_summary=has_prior_summary,
                 tokens_before=tokens_before,
+                estimated_before=estimated_before,
                 token_limit=token_limit,
                 compacted_turns=compacted_prior,
                 kept_messages=kept_messages,
@@ -1249,6 +1351,12 @@ class WindowContextBuilder:
         prior_block = latest_compaction.render_block() if latest_compaction is not None else ""
         active_messages = [m for t in turns for m in t.messages]
         active_wire_messages, _ = _merge_compaction_onto_first_user(active_messages, prior_block)
+        estimated_before = estimate_context_tokens(
+            frozen_system_prompt,
+            tools,
+            active_wire_messages,
+            max_tool_output_chars=self.config.max_tool_output_chars,
+        )
         tokens_before = estimate_calibrated_tokens(
             frozen_system_prompt,
             tools,

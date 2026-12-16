@@ -127,13 +127,15 @@ class SessionStore:
             if not raw:
                 return []
             data = json.loads(raw)
-        except (OSError, json.JSONDecodeError):
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
             return []
         if isinstance(data, dict):
             items = data.get("items", [])
         elif isinstance(data, list):
             items = data
         else:
+            return []
+        if not isinstance(items, list):
             return []
         return [dict(item) for item in items if isinstance(item, dict)]
 

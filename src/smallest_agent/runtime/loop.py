@@ -409,13 +409,18 @@ async def run_loop(
     validate_protocol_sequence(ctx.history)
     policy = permission_policy or AllowAllPermissionPolicy()
     if append_user_input:
-        effective_user_input = (
+        user_message = UserMessage(content=ctx.user_input, reminders=list(ctx.user_reminders))
+        wire_user_content = (
             f"{ctx.user_compaction_block.strip()}\n\n{ctx.user_input}"
             if ctx.user_compaction_block.strip()
             else ctx.user_input
         )
-        user_message = UserMessage(content=effective_user_input, reminders=list(ctx.user_reminders))
-        conversation: list[Message] = [*ctx.history, user_message]
+        wire_user_message = (
+            user_message.model_copy(update={"content": wire_user_content})
+            if ctx.user_compaction_block.strip()
+            else user_message
+        )
+        conversation: list[Message] = [*ctx.history, wire_user_message]
         new_messages: list[Message] = [user_message]
     else:
         user_message = next(

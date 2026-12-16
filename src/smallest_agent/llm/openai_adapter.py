@@ -143,8 +143,21 @@ _CONTEXT_OVERFLOW_RE = re.compile(
     r"|prompt is too long"
     r"|too many tokens"
     r"|exceeds the context window"
-    r"|input.*too long",
-    re.IGNORECASE | re.DOTALL,
+    r"|exceed(?:s)?\s+(?:the\s+)?(?:context\s+limit|maximum\s+number\s+of\s+tokens)"
+    r"|longer than the maximum model length"
+    r"|input\s+(?:is\s+|length\b[^\n.]{0,40}too long|tokens?\b[^\n.]{0,40}too long)",
+    re.IGNORECASE,
+)
+
+_NON_OVERFLOW_PROVIDER_CODES: frozenset[str] = frozenset(
+    {
+        "RATE_LIMIT",
+        "AUTHENTICATION_ERROR",
+        "PERMISSION_DENIED",
+        "TIMEOUT",
+        "CONNECTION_ERROR",
+        "SERVER_ERROR",
+    }
 )
 
 
@@ -202,7 +215,9 @@ def _is_context_overflow_exception(exc: Exception) -> bool:
 def _classify_exception(exc: Exception) -> tuple[str, str, bool]:
     """Return `(error_code, message, retryable_pre_stream)` for transport exceptions."""
     if isinstance(exc, ProviderError):
-        if _is_context_overflow_exception(exc):
+        if exc.code.upper() not in _NON_OVERFLOW_PROVIDER_CODES and _is_context_overflow_exception(
+            exc
+        ):
             return "CONTEXT_LENGTH_EXCEEDED", exc.message, False
         return exc.code, exc.message, exc.retryable
     if isinstance(exc, (openai.APITimeoutError, TimeoutError)):

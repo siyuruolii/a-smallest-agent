@@ -22,12 +22,7 @@ from smallest_agent.session.context import (
     CompactionRunner,
     ContextConfig,
     WindowContextBuilder,
-    _merge_compaction_onto_first_user,
-    _resolve_frozen_system_prompt,
-    _slice_active_after_compaction,
     build_turn_reminders,
-    detect_previous_turn_abnormality,
-    estimate_calibrated_tokens,
     is_post_compaction_boundary,
     previous_turn_mutated_todos,
 )
@@ -301,6 +296,7 @@ class TurnStream:
         seen_sessions: set[str] | None = None,
         last_todos_by_session: dict[str, list[dict[str, Any]]] | None = None,
         compaction_runner: CompactionRunner | None = None,
+        compaction_timeout_s: float = 45.0,
     ) -> None:
         self.turn_id = turn_id
         self.session_id = session_id
@@ -328,6 +324,7 @@ class TurnStream:
             last_todos_by_session if last_todos_by_session is not None else {}
         )
         self._compaction_runner = compaction_runner
+        self._compaction_timeout_s = compaction_timeout_s
 
         self._cancel_token = CancelToken()
         self._result: TurnResult | None = None
@@ -361,6 +358,12 @@ class TurnStream:
     async def __aexit__(self, *_exc: object) -> None:
         await self.aclose()
 
+    def _get_compaction_runner(self) -> CompactionRunner:
+        return self._compaction_runner or AdapterCompactionRunner(
+            self._adapter,
+            timeout_s=self._compaction_timeout_s,
+        )
+
     def _resolve_previous_turn_status(
         self,
         entries: Sequence[SessionEntry],
@@ -385,7 +388,7 @@ class TurnStream:
                     return status, detail
                 return status, None
             return None, None
-        return detect_previous_turn_abnormality(entries), None
+        return None, None
 
     async def _drive(self) -> AsyncIterator[AgentEvent]:
         async with self._lock_provider():
@@ -410,6 +413,10 @@ class TurnStream:
                     store=self._store,
                 )
 
+            prev_status, prev_error = self._resolve_previous_turn_status(
+                entries_before, traces=traces_before
+            )
+
             if isinstance(self._context_builder, WindowContextBuilder):
                 turn_start_usage, turn_start_subseq = _resolve_calibrated_usage(
                     entries_before, traces_before
@@ -423,7 +430,10 @@ class TurnStream:
                     tools=tool_definitions,
                     latest_usage=turn_start_usage,
                     subsequent_messages=turn_start_subseq,
+                    previous_turn_status=prev_status,
+                    previous_turn_error=prev_error,
                 )
+                reminders = list(snapshot.user_reminders)
             else:
                 snapshot = self._context_builder.build(
                     self.session_id,
@@ -432,45 +442,40 @@ class TurnStream:
                     store=self._store,
                     recalled_memories=recalled,
                 )
-            if snapshot.pending_entries:
-                self._store.append_entries(self.session_id, snapshot.pending_entries)
-
-            latest_compaction = next(
-                (e for e in reversed(entries_before) if isinstance(e, CompactionEntry)),
-                None,
-            )
-            todos = self._store.load_todos_snapshot(self.session_id)
-            has_prior_messages = any(isinstance(e, MessageEntry) for e in entries_before)
-            is_resume = (self.session_id not in self._seen_sessions) and has_prior_messages
-            prev_todos = self._last_todos_by_session.get(self.session_id)
-            todos_changed = (
-                previous_turn_mutated_todos(entries_before)
-                or (prev_todos is not None and todos != prev_todos)
-                or (prev_todos is None and not is_resume and bool(todos))
-            )
-            post_compaction = is_post_compaction_boundary(
-                entries_before, snapshot.pending_entries
-            )
-            prev_status, prev_error = self._resolve_previous_turn_status(
-                entries_before, traces=traces_before
-            )
-            reminders = build_turn_reminders(
-                recalled_memories=recalled,
-                todos=todos,
-                todos_changed=todos_changed,
-                is_resume=is_resume,
-                post_compaction=post_compaction,
-                previous_turn_status=prev_status,
-                previous_turn_error=prev_error,
-                sliding_window_compaction=latest_compaction,
-            )
-            if not isinstance(self._context_builder, WindowContextBuilder):
+                latest_compaction = next(
+                    (e for e in reversed(entries_before) if isinstance(e, CompactionEntry)),
+                    None,
+                )
+                todos = self._store.load_todos_snapshot(self.session_id)
+                has_prior_messages = any(isinstance(e, MessageEntry) for e in entries_before)
+                is_resume = (self.session_id not in self._seen_sessions) and has_prior_messages
+                prev_todos = self._last_todos_by_session.get(self.session_id)
+                todos_changed = (
+                    previous_turn_mutated_todos(entries_before)
+                    or (prev_todos is not None and todos != prev_todos)
+                    or (prev_todos is None and not is_resume and bool(todos))
+                )
+                post_compaction = is_post_compaction_boundary(
+                    entries_before, snapshot.pending_entries
+                )
+                reminders = build_turn_reminders(
+                    recalled_memories=recalled,
+                    todos=todos,
+                    todos_changed=todos_changed,
+                    is_resume=is_resume,
+                    post_compaction=post_compaction,
+                    previous_turn_status=prev_status,
+                    previous_turn_error=prev_error,
+                    sliding_window_compaction=latest_compaction,
+                )
                 for item in snapshot.user_reminders:
                     if item not in reminders:
                         reminders.append(item)
+                self._seen_sessions.add(self.session_id)
+                self._last_todos_by_session[self.session_id] = todos
 
-            self._seen_sessions.add(self.session_id)
-            self._last_todos_by_session[self.session_id] = todos
+            if snapshot.pending_entries:
+                self._store.append_entries(self.session_id, snapshot.pending_entries)
 
             user_message = UserMessage(content=self._user_input, reminders=reminders)
             user_entry = MessageEntry(message=user_message)
@@ -537,7 +542,7 @@ class TurnStream:
                                 and err is not None
                                 and err.code == "CONTEXT_LENGTH_EXCEEDED"
                             )
-                            if is_overflow:
+                            if is_overflow and not self._cancel_token.is_cancelled:
                                 if (
                                     not forced_compaction_attempted
                                     and isinstance(self._context_builder, WindowContextBuilder)
@@ -551,9 +556,7 @@ class TurnStream:
                                             self._store.load_entries(self.session_id),
                                             self._tracer.read_traces(self.session_id),
                                         )
-                                    runner = self._compaction_runner or AdapterCompactionRunner(
-                                        self._adapter
-                                    )
+                                    runner = self._get_compaction_runner()
                                     outcome = await self._context_builder.force_compact_on_overflow(
                                         self.session_id,
                                         base_system_prompt=effective_base_prompt,
@@ -676,12 +679,10 @@ class TurnStream:
                                 if new_memories:
                                     self._store.append_entries(self.session_id, new_memories)
 
-                            if isinstance(
-                                self._context_builder, WindowContextBuilder
-                            ) and final_event.result.status in (
-                                "completed",
-                                "max_steps",
-                                "interrupted",
+                            if (
+                                isinstance(self._context_builder, WindowContextBuilder)
+                                and final_event.result.status in ("completed", "max_steps")
+                                and not self._cancel_token.is_cancelled
                             ):
                                 if last_closed_usage is not None:
                                     cp_usage = last_closed_usage
@@ -691,9 +692,7 @@ class TurnStream:
                                         self._store.load_entries(self.session_id),
                                         self._tracer.read_traces(self.session_id),
                                     )
-                                runner = self._compaction_runner or AdapterCompactionRunner(
-                                    self._adapter
-                                )
+                                runner = self._get_compaction_runner()
                                 outcome = await self._context_builder.maybe_compact_after_turn(
                                     self.session_id,
                                     base_system_prompt=effective_base_prompt,
@@ -923,51 +922,35 @@ class AgentHarness:
         active_compaction = persisted.active_compaction
 
         if isinstance(self.context_builder, WindowContextBuilder):
-            context_window_tokens = self.context_builder.config.context_window_tokens
-            max_tool_output_chars = self.context_builder.config.max_tool_output_chars
+            inspector = self.context_builder
         else:
-            context_window_tokens = (
+            fallback_cwt = (
                 header.context_window_tokens
                 if header is not None and header.context_window_tokens is not None
                 else self.config.context_window_tokens
             )
-            max_tool_output_chars = self.config.max_tool_output_chars
-
-        if header is None and not persisted.entries:
-            estimated_tokens = 0
-        else:
-            frozen_system_prompt = _resolve_frozen_system_prompt(
-                persisted.entries, self.system_prompt
-            )
-            _, _, active_entries = _slice_active_after_compaction(persisted.entries)
-            active_messages: list[Message] = [entry.message for entry in active_entries]
-            compaction_block = (
-                active_compaction.render_block() if active_compaction is not None else ""
-            )
-            active_wire_messages, remaining_block = _merge_compaction_onto_first_user(
-                active_messages, compaction_block
-            )
-            if remaining_block:
-                active_wire_messages = [UserMessage(content=remaining_block), *active_wire_messages]
-            latest_usage, subsequent = _resolve_calibrated_usage(persisted.entries, traces)
-            estimated_tokens = estimate_calibrated_tokens(
-                frozen_system_prompt,
-                self.registry.definitions(),
-                active_wire_messages,
-                latest_usage=latest_usage,
-                subsequent_messages=subsequent,
-                max_tool_output_chars=max_tool_output_chars,
+            inspector = WindowContextBuilder(
+                ContextConfig(
+                    context_window_tokens=fallback_cwt,
+                    max_tool_output_chars=self.config.max_tool_output_chars,
+                )
             )
 
-        usage_ratio = (
-            estimated_tokens / context_window_tokens if context_window_tokens > 0 else 0.0
+        latest_usage, subsequent = _resolve_calibrated_usage(persisted.entries, traces)
+        inspected = inspector.inspect_active_window(
+            session_id,
+            base_system_prompt=self.system_prompt,
+            store=self.store,
+            tools=self.registry.definitions(),
+            latest_usage=latest_usage,
+            subsequent_messages=subsequent,
         )
         return SessionStateSummary(
             session_id=persisted.session_id,
             title=title,
-            estimated_tokens=estimated_tokens,
-            context_window_tokens=context_window_tokens,
-            usage_ratio=usage_ratio,
+            estimated_tokens=inspected.estimated_tokens,
+            context_window_tokens=inspected.context_window_tokens,
+            usage_ratio=inspected.usage_ratio,
             compaction_count=len(persisted.compactions),
             active_compaction=active_compaction,
             todos=list(persisted.todos),
@@ -1019,6 +1002,7 @@ class AgentHarness:
             seen_sessions=self._seen_sessions,
             last_todos_by_session=self._last_todos_by_session,
             compaction_runner=self.compaction_runner,
+            compaction_timeout_s=self.config.compaction_timeout_s,
         )
 
     async def run_turn(

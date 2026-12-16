@@ -670,3 +670,72 @@ async def test_non_overflow_bad_request_stays_bad_request() -> None:
     assert len(client.completions.calls) == 1
     assert exc_info.value.code == "BAD_REQUEST"
     assert exc_info.value.retryable is False
+
+
+@pytest.mark.parametrize(
+    "msg",
+    [
+        "input length and max_tokens exceed context limit: 210000 > 200000",
+        "The input token count (150000) exceeds the maximum number of tokens allowed (128000).",
+        "This model's maximum context length is 32768 tokens. However, decoder prompt (length 40000) is longer than the maximum model length of 32768.",
+    ],
+)
+async def test_provider_specific_overflow_messages_classify_as_context_length_exceeded(
+    msg: str,
+) -> None:
+    client = _FakeAsyncOpenAI([_bad_request_error(msg, body=None, status_code=400)])
+    adapter = OpenAIAdapter(
+        settings=AgentConfig(_env_file=None, max_retries=2),
+        client=client,
+        retry_base_delay_s=0.0,
+    )
+    with pytest.raises(ProviderError) as exc_info:
+        async for _ in adapter.stream(LLMRequest(messages=[UserMessage(content="huge")])):
+            pass
+    assert len(client.completions.calls) == 1
+    assert exc_info.value.code == "CONTEXT_LENGTH_EXCEEDED"
+    assert exc_info.value.retryable is False
+
+
+async def test_rate_limit_and_multiline_bad_request_are_not_misclassified_as_overflow() -> None:
+    # ProviderError(RATE_LIMIT) mentioning "too many tokens" must remain RATE_LIMIT and retry.
+    rate_client = _FakeAsyncOpenAI(
+        [
+            ProviderError("RATE_LIMIT", "Rate limit exceeded: too many tokens per minute", retryable=True),
+            _ScriptedStream(
+                [
+                    _chunk(content="Recovered after rate limit", finish_reason="stop"),
+                ]
+            ),
+        ]
+    )
+    rate_adapter = OpenAIAdapter(
+        settings=AgentConfig(_env_file=None, max_retries=1),
+        client=rate_client,
+        retry_base_delay_s=0.0,
+    )
+    events = [
+        ev async for ev in rate_adapter.stream(LLMRequest(messages=[UserMessage(content="hi")]))
+    ]
+    assert len(rate_client.completions.calls) == 2
+    assert any(isinstance(ev, TextDelta) and "Recovered" in ev.delta for ev in events)
+
+    # Unrelated multiline BadRequest mentioning input + too long must remain BAD_REQUEST.
+    bad_client = _FakeAsyncOpenAI(
+        [
+            _bad_request_error(
+                "Invalid input:\nparameter 'user' is too long (max 64 chars)",
+                body=None,
+                status_code=400,
+            )
+        ]
+    )
+    bad_adapter = OpenAIAdapter(
+        settings=AgentConfig(_env_file=None, max_retries=1),
+        client=bad_client,
+        retry_base_delay_s=0.0,
+    )
+    with pytest.raises(ProviderError) as exc_info:
+        async for _ in bad_adapter.stream(LLMRequest(messages=[UserMessage(content="hi")])):
+            pass
+    assert exc_info.value.code == "BAD_REQUEST"

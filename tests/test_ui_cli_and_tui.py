@@ -818,3 +818,78 @@ async def test_tui_live_turn_updates_context_ratio_and_compaction_summary(tmp_pa
         state = harness.get_session_state("live_ctx")
         expected_pct = max(0, round(state.usage_ratio * 100))
         assert f"Ctx: {expected_pct}% ({state.estimated_tokens}/8000)" in str(status_bar.content)
+
+        # Live ContextCompactedEvent also renders active compaction summary into Inspector.
+        live_inspector = "\n".join(
+            line.text for line in app.query_one("#inspector-log", RichLog).lines
+        )
+        assert "[compaction:active] mode=structured trigger=threshold rev=1" in live_inspector
+        assert "Live TUI compaction." in live_inspector
+
+
+async def test_tui_plain_text_widgets_ignore_rich_markup_closing_tags(tmp_path: Path) -> None:
+    adapter = FakeAdapter(
+        steps=[
+            [
+                ThinkingDelta(delta="Inspect [/red] regex"),
+                TextDelta(delta="Result contains [/foo] tag"),
+                AssistantDone(
+                    text="Result contains [/foo] tag",
+                    thought="Inspect [/red] regex",
+                    finish_reason="stop",
+                ),
+            ]
+        ]
+    )
+    harness = AgentHarness(tmp_path, adapter, config=load_config())
+    harness.create_session(title="Session [/bar]", session_id="s_markup")
+
+    app = SmallestAgentApp(harness=harness, cwd=tmp_path, session_id="s_markup")
+    async with app.run_test() as pilot:
+        chat_input = app.query_one("#chat-input", Input)
+        chat_input.value = "test [/baz]"
+        await pilot.press("enter")
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+
+        chat_text = "\n".join(line.text for line in app.query_one("#chat-log", RichLog).lines)
+        assert "Assistant: Result contains [/foo] tag" in chat_text
+        assert "Status: completed" in str(app.query_one("#status-bar", Static).content)
+
+
+async def test_tui_reloads_overflow_compaction_before_error_in_causal_order(
+    tmp_path: Path,
+) -> None:
+    from smallest_agent.llm.base import ProviderError
+
+    cfg = load_config(openai_api_key="sk-test", context_window_tokens=8000)
+    overflow_exc = ProviderError("CONTEXT_LENGTH_EXCEEDED", "prompt exceeded limit", retryable=False)
+    valid_summary = (
+        "## Goal & Constraints\nRetry overflow test.\n\n"
+        "## Decisions & State Evolution\n- Compacted before retry.\n\n"
+        "## Completed Work\n- Turn 1.\n\n"
+        "## Active Context & Open Items\n- Turn 2 retry."
+    )
+    adapter = FakeAdapter(
+        steps=[
+            AssistantDone(text="Turn 1 ok " + ("Y" * 800), finish_reason="stop"),
+            overflow_exc,
+            AssistantDone(text=valid_summary, finish_reason="stop"),
+            overflow_exc,
+        ]
+    )
+    harness = AgentHarness(tmp_path, adapter, config=cfg, system_prompt="Sys")
+    await harness.run_turn("s_err_order", "First turn " + ("X" * 800))
+    res2, _ = await harness.run_turn("s_err_order", "Second turn fails after overflow compaction")
+    assert res2.status == "error"
+
+    restarted = SmallestAgentApp(harness=harness, cwd=tmp_path, session_id="s_err_order")
+    async with restarted.run_test() as pilot:
+        await pilot.pause()
+        lines = [line.text.strip() for line in restarted.query_one("#chat-log", RichLog).lines]
+        u2_idx = next(
+            i for i, t in enumerate(lines) if "User: Second turn fails after overflow compaction" in t
+        )
+        comp_idx = next(i for i, t in enumerate(lines) if "trigger=context_overflow" in t)
+        err_idx = next(i for i, t in enumerate(lines) if t.startswith("[Error]"))
+        assert u2_idx < comp_idx < err_idx

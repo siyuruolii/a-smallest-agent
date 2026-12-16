@@ -406,3 +406,51 @@ def test_registry_validates_read_docs_and_list_docs_flat_schemas_and_bounds() ->
     assert err_limit is not None
     assert err_limit.error_code == "INVALID_ARGUMENTS"
     assert "le=500" in (err_limit.hint or "")
+
+
+async def test_list_docs_blocks_ignored_subdirs_case_insensitively_and_blocked_symlinks(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / ".git").mkdir()
+    (tmp_path / ".git" / "config").write_text("secret", encoding="utf-8")
+    (tmp_path / ".smallest-agent" / "sessions" / "s1").mkdir(parents=True)
+    (tmp_path / ".smallest-agent" / "sessions" / "s1" / "session.jsonl").write_text(
+        "{}\n", encoding="utf-8"
+    )
+    (tmp_path / ".GIT_UPPER_CHECK").mkdir()  # normal dir allowed
+    (tmp_path / "GIT").mkdir()
+    (tmp_path / "GIT" / "ok.txt").write_text("ok", encoding="utf-8")
+    (tmp_path / ".env").write_text("OPENAI_API_KEY=secret\n", encoding="utf-8")
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs" / "guide.md").write_text("guide", encoding="utf-8")
+
+    # On case-sensitive filesystems, create an uppercase ".GIT" dir to test case-insensitive pruning.
+    upper_git = tmp_path / ".GIT"
+    if not upper_git.exists():
+        upper_git.mkdir()
+        (upper_git / "HEAD").write_text("ref: main\n", encoding="utf-8")
+
+    symlink_created = False
+    try:
+        (tmp_path / "leak_link.txt").symlink_to(tmp_path / ".env")
+        symlink_created = True
+    except (OSError, NotImplementedError):
+        pass
+
+    tool = ListDocsTool()
+    ctx = ToolContext(session_id="s_sec", cwd=tmp_path)
+
+    for blocked in (".git", ".smallest-agent", ".smallest-agent/sessions"):
+        with pytest.raises(ToolExecutionError) as exc_info:
+            await tool.execute(ListDocsArgs(subdir=blocked), ctx)
+        assert exc_info.value.code == "ACCESS_DENIED"
+
+    root_res = await tool.execute(ListDocsArgs(subdir="."), ctx)
+    listed = root_res.output.splitlines()
+    assert "docs/guide.md" in listed
+    assert "GIT/ok.txt" in listed
+    assert not any(p.lower().startswith(".git/") for p in listed)
+    assert not any(p.lower().startswith(".smallest-agent/") for p in listed)
+    assert ".env" not in listed
+    if symlink_created:
+        assert "leak_link.txt" not in listed

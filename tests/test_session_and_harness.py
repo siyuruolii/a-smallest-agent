@@ -885,3 +885,30 @@ async def test_session_state_aggregation_and_non_mutating_inspect(tmp_path: Path
     assert missing.estimated_tokens == 0
     assert missing.usage_ratio == 0.0
     assert not harness_2.store.session_exists("does-not-exist")
+
+
+def test_corrupted_todos_json_degrades_gracefully_and_no_private_context_imports(
+    tmp_path: Path,
+) -> None:
+    store = SessionStore(tmp_path)
+    store.create_session(session_id="s_corrupt_null")
+    todos_null = store.session_path("s_corrupt_null").parent / "todos.json"
+    todos_null.write_text('{"items": null}', encoding="utf-8")
+    assert store.load_todos_snapshot("s_corrupt_null") == []
+    assert store.load_session_state("s_corrupt_null").todos == []
+
+    store.create_session(session_id="s_corrupt_bytes")
+    todos_bytes = store.session_path("s_corrupt_bytes").parent / "todos.json"
+    todos_bytes.write_bytes(b"\xff\xfe\xfa\xfb")
+    assert store.load_todos_snapshot("s_corrupt_bytes") == []
+    assert store.load_session_state("s_corrupt_bytes").todos == []
+
+    # Verify harness.py never imports private (`_`-prefixed) symbols from session.context.
+    harness_path = Path(__file__).resolve().parents[1] / "src" / "smallest_agent" / "harness.py"
+    tree = ast.parse(harness_path.read_text(encoding="utf-8"), filename=str(harness_path))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module == "smallest_agent.session.context":
+            for alias in node.names:
+                assert not alias.name.startswith("_"), (
+                    f"harness.py must not import private symbol {alias.name} from session.context"
+                )
