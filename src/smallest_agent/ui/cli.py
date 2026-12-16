@@ -1,0 +1,418 @@
+"""Thin async CLI REPL adapter over `AgentHarness` with cooperative Ctrl+C cancellation."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import signal
+import sys
+from collections.abc import Awaitable, Callable, Sequence
+from contextlib import contextmanager
+from pathlib import Path
+from typing import TextIO
+
+from smallest_agent.config import load_config
+from smallest_agent.harness import AgentHarness, TurnStream
+from smallest_agent.types import (
+    AgentEvent,
+    AssistantEndEvent,
+    AssistantMessage,
+    MessageEntry,
+    StepStartEvent,
+    TextDeltaEvent,
+    ThinkingDeltaEvent,
+    ToolEndEvent,
+    ToolStartEvent,
+    TurnEndEvent,
+    TurnStartEvent,
+    UserMessage,
+)
+from smallest_agent.ui._demo import create_demo_adapter
+
+InputReader = Callable[[str], Awaitable[str]]
+OutputWriter = Callable[[str], None]
+
+_HELP_TEXT = (
+    "Commands:\n"
+    "  /new [title]         Create a new session and switch to it\n"
+    "  /sessions            List persisted sessions (* = active)\n"
+    "  /switch <session_id> Switch to an existing session\n"
+    "  /history             Show user/assistant chat history for active session\n"
+    "  /help                Show this help message\n"
+    "  /exit, /quit         Exit the CLI"
+)
+
+
+def build_harness(cwd: Path | None = None, *, demo: bool = False) -> AgentHarness:
+    """Create an `AgentHarness` from config, optionally using the offline demo adapter."""
+    config = load_config()
+    if demo:
+        return AgentHarness.from_config(config, cwd=cwd, adapter=create_demo_adapter())
+    return AgentHarness.from_config(config, cwd=cwd)
+
+
+def _make_stream_writer(stream: TextIO) -> OutputWriter:
+    def _write(chunk: str) -> None:
+        stream.write(chunk)
+        stream.flush()
+
+    return _write
+
+
+async def _default_input_reader(prompt: str) -> str:
+    return await asyncio.to_thread(input, prompt)
+
+
+def _format_tool_end(event: ToolEndEvent) -> str:
+    if event.skipped:
+        status = "skipped"
+        detail = event.result.error or "skipped"
+    elif event.result.interrupted:
+        status = "interrupted"
+        detail = event.result.error or "用户中断"
+    elif event.result.ok:
+        status = "ok"
+        preview = event.result.output.replace("\n", " ").strip()
+        detail = preview if len(preview) <= 160 else f"{preview[:157]}..."
+    else:
+        status = "error"
+        detail = event.result.error or event.result.error_code or "failed"
+    return f"[tool:end] {event.call.name} [{status}] ({event.duration_ms}ms): {detail}\n"
+
+
+@contextmanager
+def _install_sigint_handler(
+    loop: asyncio.AbstractEventLoop,
+    on_sigint: Callable[[], None],
+):
+    """Install a cross-platform SIGINT handler that works on Windows and Unix."""
+    used_loop_handler = False
+    previous_handler = None
+    try:
+        loop.add_signal_handler(signal.SIGINT, on_sigint)
+        used_loop_handler = True
+    except (NotImplementedError, RuntimeError, ValueError):
+        previous_handler = signal.getsignal(signal.SIGINT)
+
+        def _threadsafe_sigint(_signum: int, _frame: object) -> None:
+            if not loop.is_closed():
+                loop.call_soon_threadsafe(on_sigint)
+
+        signal.signal(signal.SIGINT, _threadsafe_sigint)
+
+    try:
+        yield
+    finally:
+        if used_loop_handler:
+            loop.remove_signal_handler(signal.SIGINT)
+        elif previous_handler is not None:
+            signal.signal(signal.SIGINT, previous_handler)
+
+
+class _TurnPrinter:
+    """Stateful single-turn `AgentEvent` formatter for streaming CLI output."""
+
+    def __init__(self, write: OutputWriter, *, use_ansi: bool = False) -> None:
+        self._write = write
+        self._use_ansi = use_ansi
+        self._in_thinking = False
+        self._in_text = False
+        self._saw_thinking_delta = False
+        self._saw_text_delta = False
+
+    def _close_thinking(self) -> None:
+        if self._in_thinking:
+            if self._use_ansi:
+                self._write("\033[0m")
+            self._write("\n")
+            self._in_thinking = False
+
+    def _close_text(self) -> None:
+        if self._in_text:
+            self._write("\n")
+            self._in_text = False
+
+    def _close_open_streams(self) -> None:
+        self._close_thinking()
+        self._close_text()
+
+    def handle(self, event: AgentEvent) -> None:
+        if isinstance(event, TurnStartEvent):
+            if event.recalled_memories:
+                self._write(f"[memory] recalled {len(event.recalled_memories)} item(s)\n")
+            return
+
+        if isinstance(event, StepStartEvent):
+            self._close_open_streams()
+            self._saw_thinking_delta = False
+            self._saw_text_delta = False
+            return
+
+        if isinstance(event, ThinkingDeltaEvent):
+            self._close_text()
+            if not self._in_thinking:
+                if self._use_ansi:
+                    self._write("\033[2m")
+                self._write("[thinking] ")
+                self._in_thinking = True
+            self._saw_thinking_delta = True
+            self._write(event.delta)
+            return
+
+        if isinstance(event, TextDeltaEvent):
+            self._close_thinking()
+            if not self._in_text:
+                self._write("[assistant] ")
+                self._in_text = True
+            self._saw_text_delta = True
+            self._write(event.delta)
+            return
+
+        if isinstance(event, AssistantEndEvent):
+            if not self._saw_thinking_delta and event.thought:
+                self._close_open_streams()
+                if self._use_ansi:
+                    self._write(f"\033[2m[thinking] {event.thought}\033[0m\n")
+                else:
+                    self._write(f"[thinking] {event.thought}\n")
+            if not self._saw_text_delta and event.message.content:
+                self._close_open_streams()
+                self._write(f"[assistant] {event.message.content}\n")
+            self._close_open_streams()
+            return
+
+        if isinstance(event, ToolStartEvent):
+            self._close_open_streams()
+            args_repr = event.call.raw_arguments or str(event.call.arguments or {})
+            self._write(f"[tool:start] {event.call.name}({args_repr})\n")
+            return
+
+        if isinstance(event, ToolEndEvent):
+            self._close_open_streams()
+            self._write(_format_tool_end(event))
+            return
+
+        if isinstance(event, TurnEndEvent):
+            self._close_open_streams()
+            summary = (
+                f"[turn:end] status={event.result.status} "
+                f"steps={event.result.steps_executed}"
+            )
+            err = event.error or event.result.error
+            if err is not None:
+                summary += f" error={err.message}"
+            self._write(summary + "\n")
+
+
+async def stream_cli_turn(
+    stream: TurnStream,
+    write: OutputWriter,
+    *,
+    use_ansi: bool = False,
+) -> None:
+    """Consume a `TurnStream` with cooperative Ctrl+C (`SIGINT`) cancellation."""
+    loop = asyncio.get_running_loop()
+    printer = _TurnPrinter(write, use_ansi=use_ansi)
+    cancel_notified = False
+
+    def _request_cancel() -> None:
+        nonlocal cancel_notified
+        stream.cancel("用户中断")
+        if not cancel_notified:
+            cancel_notified = True
+            write("\n[interrupt] Cancelling turn (用户中断)...\n")
+
+    with _install_sigint_handler(loop, _request_cancel):
+        try:
+            while True:
+                try:
+                    event = await stream.__anext__()
+                except StopAsyncIteration:
+                    break
+                except KeyboardInterrupt:
+                    _request_cancel()
+                    continue
+                printer.handle(event)
+        finally:
+            await stream.aclose()
+
+
+def _resolve_initial_session(
+    harness: AgentHarness,
+    *,
+    session_id: str | None,
+    title: str,
+) -> str:
+    existing = harness.list_sessions()
+    existing_ids = {item.session_id for item in existing}
+    if session_id is not None:
+        if session_id not in existing_ids:
+            harness.create_session(title=title, session_id=session_id)
+        return session_id
+    if existing:
+        return existing[0].session_id
+    created = harness.create_session(title=title or "Session 1")
+    return created.session_id
+
+
+def _handle_command(
+    raw_line: str,
+    harness: AgentHarness,
+    current_session_id: str,
+    write: OutputWriter,
+) -> tuple[str, bool]:
+    parts = raw_line.strip().split(maxsplit=1)
+    cmd = parts[0].lower()
+    arg = parts[1].strip() if len(parts) > 1 else ""
+
+    if cmd in ("/exit", "/quit"):
+        write("Bye.\n")
+        return current_session_id, True
+
+    if cmd == "/help":
+        write(_HELP_TEXT + "\n")
+        return current_session_id, False
+
+    if cmd == "/new":
+        header = harness.create_session(title=arg)
+        title_note = f" ({header.title})" if header.title else ""
+        write(f"Created and switched to session: {header.session_id}{title_note}\n")
+        return header.session_id, False
+
+    if cmd == "/sessions":
+        sessions = harness.list_sessions()
+        if not sessions:
+            write("(no sessions)\n")
+            return current_session_id, False
+        for item in sessions:
+            marker = "*" if item.session_id == current_session_id else " "
+            title_text = item.title or "(untitled)"
+            write(f"{marker} {item.session_id} | {title_text} | {item.created_at.isoformat()}\n")
+        return current_session_id, False
+
+    if cmd == "/switch":
+        if not arg:
+            write("Usage: /switch <session_id>\n")
+            return current_session_id, False
+        sessions = harness.list_sessions()
+        if arg not in {item.session_id for item in sessions}:
+            write(f"Session not found: {arg}\n")
+            return current_session_id, False
+        write(f"Switched to session: {arg}\n")
+        return arg, False
+
+    if cmd == "/history":
+        history = harness.get_chat_history(current_session_id)
+        if not history:
+            write("(no messages)\n")
+            return current_session_id, False
+        for entry in history:
+            if not isinstance(entry, MessageEntry):
+                continue
+            msg = entry.message
+            if isinstance(msg, UserMessage):
+                write(f"[user] {msg.content}\n")
+            elif isinstance(msg, AssistantMessage):
+                if not msg.content and not msg.interrupted:
+                    continue
+                suffix = " [interrupted]" if msg.interrupted else ""
+                write(f"[assistant] {msg.content}{suffix}\n")
+        return current_session_id, False
+
+    write(f"Unknown command: {cmd}. Type /help for available commands.\n")
+    return current_session_id, False
+
+
+async def run_cli(
+    *,
+    harness: AgentHarness | None = None,
+    cwd: Path | None = None,
+    session_id: str | None = None,
+    title: str = "",
+    demo: bool = False,
+    input_reader: InputReader | None = None,
+    output_stream: TextIO | None = None,
+    output_writer: OutputWriter | None = None,
+    on_stream: Callable[[TurnStream], None] | None = None,
+) -> int:
+    """Run the thin async CLI REPL until `/exit`, `/quit`, or EOF."""
+    resolved_harness = harness if harness is not None else build_harness(cwd=cwd, demo=demo)
+    target_stream = output_stream if output_stream is not None else sys.stdout
+    write = output_writer if output_writer is not None else _make_stream_writer(target_stream)
+    read_line = input_reader if input_reader is not None else _default_input_reader
+    use_ansi = bool(output_writer is None and getattr(target_stream, "isatty", lambda: False)())
+
+    current_session_id = _resolve_initial_session(
+        resolved_harness,
+        session_id=session_id,
+        title=title,
+    )
+    mode_tag = " [demo]" if demo else ""
+    write(
+        f"smallest-agent CLI{mode_tag} | session={current_session_id} | "
+        f"type /help for commands\n"
+    )
+
+    while True:
+        prompt = f"[{current_session_id[:8]}]> "
+        try:
+            line = await read_line(prompt)
+        except EOFError:
+            write("\nBye.\n")
+            return 0
+        except KeyboardInterrupt:
+            write("\nInterrupted. Type /exit or /quit to exit.\n")
+            continue
+
+        stripped = line.strip()
+        if not stripped:
+            continue
+
+        if stripped.startswith("/"):
+            current_session_id, should_exit = _handle_command(
+                stripped,
+                resolved_harness,
+                current_session_id,
+                write,
+            )
+            if should_exit:
+                return 0
+            continue
+
+        stream = resolved_harness.stream_turn(current_session_id, stripped)
+        if on_stream is not None:
+            on_stream(stream)
+        await stream_cli_turn(stream, write, use_ansi=use_ansi)
+
+
+def _build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="smallest-agent",
+        description="Thin async CLI REPL for smallest-agent.",
+    )
+    parser.add_argument("--cwd", type=Path, default=None, help="Workspace directory path.")
+    parser.add_argument("--session", default=None, help="Initial session ID to resume or create.")
+    parser.add_argument("--title", default="", help="Optional title when creating a session.")
+    parser.add_argument(
+        "--demo",
+        action="store_true",
+        help="Run offline with the built-in scripted demo adapter (no API key required).",
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Sync CLI entry point."""
+    args = _build_arg_parser().parse_args(argv)
+    return asyncio.run(
+        run_cli(
+            cwd=args.cwd,
+            session_id=args.session,
+            title=args.title,
+            demo=args.demo,
+        )
+    )
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

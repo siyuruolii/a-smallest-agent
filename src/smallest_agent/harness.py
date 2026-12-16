@@ -1,0 +1,478 @@
+"""Stateful orchestration entry point: AgentHarness, TurnStream, and Slice 6 seams."""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import AsyncIterator, Callable, Sequence
+from contextlib import suppress
+from pathlib import Path
+from typing import Any, Protocol
+from weakref import WeakKeyDictionary
+
+from smallest_agent.config import AgentConfig, load_config
+from smallest_agent.llm.base import ProviderAdapter
+from smallest_agent.llm.openai_adapter import OpenAIAdapter
+from smallest_agent.runtime.loop import (
+    ToolApprovalGate,
+    ToolPermissionPolicy,
+    run_loop,
+)
+from smallest_agent.runtime.tracer import Tracer, TraceRecord
+from smallest_agent.session.context import WindowContextBuilder
+from smallest_agent.session.memory import LightweightMemoryManager
+from smallest_agent.session.store import SessionStore
+from smallest_agent.tools import ToolRegistry, build_default_registry
+from smallest_agent.types import (
+    AgentContext,
+    AgentEvent,
+    AssistantEndEvent,
+    AssistantMessage,
+    CancelToken,
+    CompactionEntry,
+    ContextSnapshot,
+    MemoryEntry,
+    Message,
+    MessageEntry,
+    SessionEntry,
+    SessionHeaderEntry,
+    StepEndEvent,
+    StepOutcome,
+    StepStartEvent,
+    ToolContext,
+    ToolEndEvent,
+    ToolMessage,
+    TurnEndEvent,
+    TurnResult,
+    TurnStartEvent,
+    UserMessage,
+    new_id,
+    validate_protocol_sequence,
+)
+
+DEFAULT_SYSTEM_PROMPT = (
+    "You are a concise, accurate, tool-using assistant. "
+    "Use the available tools when needed, inspect tool results carefully, "
+    "and answer directly once you have enough information."
+)
+
+
+class ContextBuilder(Protocol):
+    """Extension seam for Slice 6 context reconstruction, pruning, and compaction."""
+
+    def build(
+        self,
+        session_id: str,
+        user_input: str,
+        *,
+        base_system_prompt: str,
+        store: SessionStore,
+        recalled_memories: Sequence[MemoryEntry] = (),
+    ) -> ContextSnapshot: ...
+
+
+class MemoryManager(Protocol):
+    """Extension seam for Slice 6 lightweight memory recall and extraction."""
+
+    def recall(
+        self,
+        session_id: str,
+        user_input: str,
+        *,
+        store: SessionStore,
+    ) -> list[MemoryEntry]: ...
+
+    def record_turn(
+        self,
+        session_id: str,
+        turn_result: TurnResult,
+        *,
+        user_input: str,
+        store: SessionStore,
+    ) -> list[MemoryEntry]: ...
+
+
+async def _close_async_iter(aiter: AsyncIterator[Any]) -> None:
+    aclose = getattr(aiter, "aclose", None)
+    if callable(aclose):
+        with suppress(Exception):
+            await aclose()
+
+
+def _persist_closed_step(
+    store: SessionStore,
+    session_id: str,
+    outcome: StepOutcome,
+    assistant_msg: AssistantMessage | None,
+    tool_msgs: Sequence[ToolMessage],
+) -> None:
+    """Persist a closed step's messages atomically only when protocol-valid and paired."""
+    if assistant_msg is None or outcome == "error":
+        return
+
+    if assistant_msg.tool_calls:
+        if len(tool_msgs) != len(assistant_msg.tool_calls):
+            return
+        step_messages: list[Message] = [assistant_msg, *tool_msgs]
+        validate_protocol_sequence(step_messages)
+        store.append_entries(
+            session_id,
+            [MessageEntry(message=msg) for msg in step_messages],
+        )
+        return
+
+    if tool_msgs:
+        return
+
+    if outcome == "completed" or assistant_msg.content != "":
+        store.append_entry(session_id, MessageEntry(message=assistant_msg))
+
+
+class TurnStream:
+    """Async event stream handle for a single turn with cooperative cancellation."""
+
+    def __init__(
+        self,
+        *,
+        turn_id: str,
+        session_id: str,
+        user_input: str,
+        cwd: Path,
+        lock_provider: Callable[[], asyncio.Lock],
+        adapter: ProviderAdapter,
+        registry: ToolRegistry,
+        store: SessionStore,
+        tracer: Tracer,
+        context_builder: ContextBuilder,
+        memory_manager: MemoryManager | None,
+        base_system_prompt: str,
+        max_steps: int,
+        model: str | None,
+        temperature: float | None,
+        request_timeout_s: float,
+        tool_timeout_s: float,
+        permission_policy: ToolPermissionPolicy | None,
+        approval_gate: ToolApprovalGate | None,
+        session_title: str = "",
+    ) -> None:
+        self.turn_id = turn_id
+        self.session_id = session_id
+        self._user_input = user_input
+        self._cwd = cwd
+        self._lock_provider = lock_provider
+        self._adapter = adapter
+        self._registry = registry
+        self._store = store
+        self._tracer = tracer
+        self._context_builder = context_builder
+        self._memory_manager = memory_manager
+        self._base_system_prompt = base_system_prompt
+        self._max_steps = max_steps
+        self._model = model
+        self._temperature = temperature
+        self._request_timeout_s = request_timeout_s
+        self._tool_timeout_s = tool_timeout_s
+        self._permission_policy = permission_policy
+        self._approval_gate = approval_gate
+        self._session_title = session_title
+
+        self._cancel_token = CancelToken()
+        self._result: TurnResult | None = None
+        self._aiter: AsyncIterator[AgentEvent] | None = None
+
+    @property
+    def result(self) -> TurnResult | None:
+        """Final `TurnResult`, populated as soon as `TurnEndEvent` is yielded."""
+        return self._result
+
+    def cancel(self, reason: str = "用户中断") -> None:
+        """Request cooperative cancellation of this turn at the next safe checkpoint."""
+        self._cancel_token.cancel(reason)
+
+    def __aiter__(self) -> TurnStream:
+        return self
+
+    async def __anext__(self) -> AgentEvent:
+        if self._aiter is None:
+            self._aiter = self._drive()
+        return await self._aiter.__anext__()
+
+    async def aclose(self) -> None:
+        """Close the underlying stream generator and release the session lock."""
+        if self._aiter is not None:
+            await _close_async_iter(self._aiter)
+
+    async def __aenter__(self) -> TurnStream:
+        return self
+
+    async def __aexit__(self, *_exc: object) -> None:
+        await self.aclose()
+
+    async def _drive(self) -> AsyncIterator[AgentEvent]:
+        async with self._lock_provider():
+            self._store.ensure_session(self.session_id, title=self._session_title)
+
+            recalled: list[MemoryEntry] = []
+            if self._memory_manager is not None:
+                recalled = self._memory_manager.recall(
+                    self.session_id,
+                    self._user_input,
+                    store=self._store,
+                )
+
+            snapshot = self._context_builder.build(
+                self.session_id,
+                self._user_input,
+                base_system_prompt=self._base_system_prompt,
+                store=self._store,
+                recalled_memories=recalled,
+            )
+            if snapshot.pending_entries:
+                self._store.append_entries(self.session_id, snapshot.pending_entries)
+
+            user_message = UserMessage(content=self._user_input)
+            turn_start = TurnStartEvent(
+                turn_id=self.turn_id,
+                step=0,
+                session_id=self.session_id,
+                user_message=user_message,
+                recalled_memories=list(snapshot.recalled_memories),
+            )
+            self._store.append_entry(self.session_id, MessageEntry(message=user_message))
+            self._tracer.record(self.session_id, turn_start)
+            yield turn_start
+
+            ctx = AgentContext(
+                turn_id=self.turn_id,
+                system_prompt=snapshot.system_prompt,
+                history=list(snapshot.history),
+                user_input=self._user_input,
+                tool_context=ToolContext(session_id=self.session_id, cwd=self._cwd),
+                max_steps=self._max_steps,
+                model=self._model,
+                temperature=self._temperature,
+                request_timeout_s=self._request_timeout_s,
+                tool_timeout_s=self._tool_timeout_s,
+            )
+
+            loop_iter = run_loop(
+                ctx,
+                self._adapter,
+                self._registry,
+                cancel=self._cancel_token,
+                permission_policy=self._permission_policy,
+                approval_gate=self._approval_gate,
+                emit_turn_start=False,
+            )
+            step_assistant_msg: AssistantMessage | None = None
+            step_tool_msgs: list[ToolMessage] = []
+            try:
+                async for event in loop_iter:
+                    self._tracer.record(self.session_id, event)
+                    if isinstance(event, StepStartEvent):
+                        step_assistant_msg = None
+                        step_tool_msgs = []
+                    elif isinstance(event, AssistantEndEvent):
+                        step_assistant_msg = event.message
+                    elif isinstance(event, ToolEndEvent):
+                        step_tool_msgs.append(ToolMessage.from_result(event.result))
+                    elif isinstance(event, StepEndEvent):
+                        _persist_closed_step(
+                            self._store,
+                            self.session_id,
+                            event.outcome,
+                            step_assistant_msg,
+                            step_tool_msgs,
+                        )
+                        step_assistant_msg = None
+                        step_tool_msgs = []
+                    elif isinstance(event, TurnEndEvent):
+                        self._result = event.result
+                        if self._memory_manager is not None:
+                            new_memories = self._memory_manager.record_turn(
+                                self.session_id,
+                                event.result,
+                                user_input=self._user_input,
+                                store=self._store,
+                            )
+                            if new_memories:
+                                self._store.append_entries(self.session_id, new_memories)
+                    yield event
+            finally:
+                await _close_async_iter(loop_iter)
+
+
+class AgentHarness:
+    """Single stateful runtime orchestrator for CLI, TUI, and integration tests."""
+
+    def __init__(
+        self,
+        cwd: Path,
+        adapter: ProviderAdapter,
+        *,
+        registry: ToolRegistry | None = None,
+        config: AgentConfig | None = None,
+        store: SessionStore | None = None,
+        tracer: Tracer | None = None,
+        system_prompt: str | None = None,
+        context_builder: ContextBuilder | None = None,
+        memory_manager: MemoryManager | None = None,
+        default_permission_policy: ToolPermissionPolicy | None = None,
+        default_approval_gate: ToolApprovalGate | None = None,
+    ) -> None:
+        self.cwd = Path(cwd).resolve()
+        self.config = config or load_config()
+        self.adapter = adapter
+        self.registry = registry if registry is not None else build_default_registry()
+        self.store = store if store is not None else SessionStore(self.cwd)
+        self.tracer = tracer if tracer is not None else Tracer(self.cwd)
+        configured_prompt = getattr(self.config, "system_prompt", None)
+        self.system_prompt = (
+            system_prompt
+            if system_prompt is not None
+            else (configured_prompt or DEFAULT_SYSTEM_PROMPT)
+        )
+        self.context_builder: ContextBuilder = (
+            context_builder if context_builder is not None else WindowContextBuilder()
+        )
+        self.memory_manager: MemoryManager | None = (
+            memory_manager if memory_manager is not None else LightweightMemoryManager()
+        )
+        self.default_permission_policy = default_permission_policy
+        self.default_approval_gate = default_approval_gate
+        self._locks_by_loop: WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, asyncio.Lock]] = (
+            WeakKeyDictionary()
+        )
+
+    def _get_session_lock(self, session_id: str) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        loop_locks = self._locks_by_loop.get(loop)
+        if loop_locks is None:
+            loop_locks = {}
+            self._locks_by_loop[loop] = loop_locks
+        lock = loop_locks.get(session_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            loop_locks[session_id] = lock
+        return lock
+
+    @classmethod
+    def from_config(
+        cls,
+        config: AgentConfig | None = None,
+        *,
+        cwd: Path | None = None,
+        adapter: ProviderAdapter | None = None,
+        **kwargs: Any,
+    ) -> AgentHarness:
+        """Instantiate `AgentHarness` from `AgentConfig`, defaulting to `OpenAIAdapter(config)`."""
+        resolved_config = config if config is not None else load_config()
+        resolved_cwd = Path.cwd() if cwd is None else Path(cwd)
+        resolved_adapter: ProviderAdapter = (
+            adapter if adapter is not None else OpenAIAdapter(resolved_config)
+        )
+        return cls(resolved_cwd, resolved_adapter, config=resolved_config, **kwargs)
+
+    def create_session(self, title: str = "", session_id: str | None = None) -> SessionHeaderEntry:
+        """Create a new persisted session."""
+        return self.store.create_session(title=title, session_id=session_id)
+
+    def list_sessions(self) -> list[SessionHeaderEntry]:
+        """List all persisted sessions in `cwd`."""
+        return self.store.list_sessions()
+
+    def get_chat_history(
+        self,
+        session_id: str,
+        *,
+        include_compaction: bool = False,
+    ) -> list[MessageEntry | CompactionEntry]:
+        """Return UI-filtered chat history for `session_id`."""
+        return self.store.get_chat_history(session_id, include_compaction=include_compaction)
+
+    def get_entries(self, session_id: str) -> list[SessionEntry]:
+        """Return all persisted `SessionEntry` records for `session_id`."""
+        return self.store.load_entries(session_id)
+
+    def get_memories(self, session_id: str) -> list[MemoryEntry]:
+        """Return all persisted `MemoryEntry` records for `session_id`."""
+        return [
+            entry
+            for entry in self.store.load_entries(session_id)
+            if isinstance(entry, MemoryEntry)
+        ]
+
+    def read_traces(self, session_id: str) -> list[TraceRecord]:
+        """Read persisted runtime trace records for `session_id`."""
+        return self.tracer.read_traces(session_id)
+
+    def stream_turn(
+        self,
+        session_id: str,
+        user_input: str,
+        *,
+        permission_policy: ToolPermissionPolicy | None = None,
+        approval_gate: ToolApprovalGate | None = None,
+        max_steps: int | None = None,
+        model: str | None = None,
+        temperature: float | None = None,
+        session_title: str = "",
+    ) -> TurnStream:
+        """Create a streaming turn handle serialized per `session_id`."""
+        return TurnStream(
+            turn_id=new_id(),
+            session_id=session_id,
+            user_input=user_input,
+            cwd=self.cwd,
+            lock_provider=lambda sid=session_id: self._get_session_lock(sid),
+            adapter=self.adapter,
+            registry=self.registry,
+            store=self.store,
+            tracer=self.tracer,
+            context_builder=self.context_builder,
+            memory_manager=self.memory_manager,
+            base_system_prompt=self.system_prompt,
+            max_steps=max_steps if max_steps is not None else self.config.max_steps,
+            model=model if model is not None else self.config.openai_model,
+            temperature=temperature,
+            request_timeout_s=self.config.request_timeout_s,
+            tool_timeout_s=self.config.tool_timeout_s,
+            permission_policy=(
+                permission_policy
+                if permission_policy is not None
+                else self.default_permission_policy
+            ),
+            approval_gate=(
+                approval_gate if approval_gate is not None else self.default_approval_gate
+            ),
+            session_title=session_title,
+        )
+
+    async def run_turn(
+        self,
+        session_id: str,
+        user_input: str,
+        *,
+        permission_policy: ToolPermissionPolicy | None = None,
+        approval_gate: ToolApprovalGate | None = None,
+        max_steps: int | None = None,
+        model: str | None = None,
+        temperature: float | None = None,
+        session_title: str = "",
+    ) -> tuple[TurnResult, list[AgentEvent]]:
+        """Execute a full turn and return `(TurnResult, collected_events)`."""
+        stream = self.stream_turn(
+            session_id,
+            user_input,
+            permission_policy=permission_policy,
+            approval_gate=approval_gate,
+            max_steps=max_steps,
+            model=model,
+            temperature=temperature,
+            session_title=session_title,
+        )
+        events: list[AgentEvent] = []
+        async for event in stream:
+            events.append(event)
+        if stream.result is None:
+            raise RuntimeError("TurnStream finished without producing a TurnEndEvent result.")
+        return stream.result, events
