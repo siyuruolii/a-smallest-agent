@@ -22,8 +22,12 @@ from smallest_agent.session.context import (
     CompactionRunner,
     ContextConfig,
     WindowContextBuilder,
+    _merge_compaction_onto_first_user,
+    _resolve_frozen_system_prompt,
+    _slice_active_after_compaction,
     build_turn_reminders,
     detect_previous_turn_abnormality,
+    estimate_calibrated_tokens,
     is_post_compaction_boundary,
     previous_turn_mutated_todos,
 )
@@ -47,6 +51,7 @@ from smallest_agent.types import (
     MessageEntry,
     SessionEntry,
     SessionHeaderEntry,
+    SessionStateSummary,
     StepEndEvent,
     StepOutcome,
     StepStartEvent,
@@ -908,6 +913,67 @@ class AgentHarness:
     def read_traces(self, session_id: str) -> list[TraceRecord]:
         """Read persisted runtime trace records for `session_id`."""
         return self.tracer.read_traces(session_id)
+
+    def get_session_state(self, session_id: str) -> SessionStateSummary:
+        """Aggregate persisted state and calibrated token usage without mutating session state."""
+        persisted = self.store.load_session_state(session_id)
+        traces = self.tracer.read_traces(session_id)
+        header = persisted.header
+        title = header.title if header is not None else ""
+        active_compaction = persisted.active_compaction
+
+        if isinstance(self.context_builder, WindowContextBuilder):
+            context_window_tokens = self.context_builder.config.context_window_tokens
+            max_tool_output_chars = self.context_builder.config.max_tool_output_chars
+        else:
+            context_window_tokens = (
+                header.context_window_tokens
+                if header is not None and header.context_window_tokens is not None
+                else self.config.context_window_tokens
+            )
+            max_tool_output_chars = self.config.max_tool_output_chars
+
+        if header is None and not persisted.entries:
+            estimated_tokens = 0
+        else:
+            frozen_system_prompt = _resolve_frozen_system_prompt(
+                persisted.entries, self.system_prompt
+            )
+            _, _, active_entries = _slice_active_after_compaction(persisted.entries)
+            active_messages: list[Message] = [entry.message for entry in active_entries]
+            compaction_block = (
+                active_compaction.render_block() if active_compaction is not None else ""
+            )
+            active_wire_messages, remaining_block = _merge_compaction_onto_first_user(
+                active_messages, compaction_block
+            )
+            if remaining_block:
+                active_wire_messages = [UserMessage(content=remaining_block), *active_wire_messages]
+            latest_usage, subsequent = _resolve_calibrated_usage(persisted.entries, traces)
+            estimated_tokens = estimate_calibrated_tokens(
+                frozen_system_prompt,
+                self.registry.definitions(),
+                active_wire_messages,
+                latest_usage=latest_usage,
+                subsequent_messages=subsequent,
+                max_tool_output_chars=max_tool_output_chars,
+            )
+
+        usage_ratio = (
+            estimated_tokens / context_window_tokens if context_window_tokens > 0 else 0.0
+        )
+        return SessionStateSummary(
+            session_id=persisted.session_id,
+            title=title,
+            estimated_tokens=estimated_tokens,
+            context_window_tokens=context_window_tokens,
+            usage_ratio=usage_ratio,
+            compaction_count=len(persisted.compactions),
+            active_compaction=active_compaction,
+            todos=list(persisted.todos),
+            memories=list(persisted.memories),
+            traces_count=len(traces),
+        )
 
     def stream_turn(
         self,

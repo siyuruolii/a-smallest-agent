@@ -17,8 +17,11 @@ from smallest_agent.harness import AgentHarness, TurnStream
 from smallest_agent.types import (
     AssistantEndEvent,
     AssistantMessage,
+    CompactionEntry,
     ContextCompactedEvent,
+    ErrorInfo,
     MessageEntry,
+    SessionStateSummary,
     StepStartEvent,
     TextDeltaEvent,
     ThinkingDeltaEvent,
@@ -31,6 +34,7 @@ from smallest_agent.types import (
 from smallest_agent.ui._demo import create_demo_adapter
 from smallest_agent.ui.errors import (
     format_compaction_chat_divider,
+    format_compaction_entry_chat_divider,
     format_compaction_inspector_line,
     format_user_error,
 )
@@ -42,6 +46,10 @@ class SessionListItem(ListItem):
     def __init__(self, session_id: str, label_text: str) -> None:
         super().__init__(Label(label_text))
         self.session_id = session_id
+
+
+def _format_ctx_pct(usage_ratio: float) -> int:
+    return max(0, round(usage_ratio * 100))
 
 
 def _format_tool_end_line(event: ToolEndEvent) -> str:
@@ -182,7 +190,7 @@ class SmallestAgentApp(App[None]):
                     yield Button("Stop", id="stop-btn", variant="error")
             with Vertical(id="inspector-pane"):
                 yield Static("Inspector", classes="pane-title")
-                yield Static("Traces: 0 | Memories: 0", id="inspector-summary")
+                yield Static("Ctx: 0% | Compactions: 0 | Todos: 0 open | Memories: 0 | Traces: 0", id="inspector-summary")
                 yield Static("", id="inspector-thought")
                 yield RichLog(id="inspector-log", wrap=True, highlight=False, markup=False)
         yield Footer()
@@ -218,35 +226,106 @@ class SmallestAgentApp(App[None]):
         if active_index is not None:
             list_view.index = active_index
 
+    def _render_status_bar(
+        self,
+        session_id: str,
+        status_text: str,
+        *,
+        state: SessionStateSummary | None = None,
+    ) -> SessionStateSummary:
+        resolved = state if state is not None else self.harness.get_session_state(session_id)
+        pct = _format_ctx_pct(resolved.usage_ratio)
+        self.query_one("#status-bar", Static).update(
+            f"Session: {session_id[:8]} | Ctx: {pct}% "
+            f"({resolved.estimated_tokens}/{resolved.context_window_tokens}) | "
+            f"Status: {status_text}"
+        )
+        return resolved
+
     def _load_session_view(self, session_id: str) -> None:
         chat_log = self.query_one("#chat-log", RichLog)
         streaming_preview = self.query_one("#streaming-preview", Static)
         inspector_thought = self.query_one("#inspector-thought", Static)
         inspector_log = self.query_one("#inspector-log", RichLog)
-        status_bar = self.query_one("#status-bar", Static)
 
         chat_log.clear()
         streaming_preview.update("")
         inspector_thought.update("")
         inspector_log.clear()
 
-        for entry in self.harness.get_chat_history(session_id):
+        state = self.harness.get_session_state(session_id)
+        traces = self.harness.read_traces(session_id)
+
+        turn_start_users: dict[str, UserMessage] = {}
+        failed_turns: list[tuple[UserMessage | None, ErrorInfo]] = []
+        for rec in traces:
+            ev = rec.event
+            if isinstance(ev, TurnStartEvent):
+                turn_start_users[ev.turn_id] = ev.user_message
+            elif isinstance(ev, TurnEndEvent):
+                err = ev.error or ev.result.error
+                if err is not None:
+                    failed_turns.append((turn_start_users.get(ev.turn_id), err))
+
+        pending_error: ErrorInfo | None = None
+        for entry in self.harness.get_chat_history(session_id, include_compaction=True):
+            if isinstance(entry, CompactionEntry):
+                if pending_error is not None:
+                    chat_log.write(f"[Error] {format_user_error(pending_error)}")
+                    pending_error = None
+                chat_log.write(format_compaction_entry_chat_divider(entry))
+                continue
             if not isinstance(entry, MessageEntry):
                 continue
             msg = entry.message
             if isinstance(msg, UserMessage):
+                if pending_error is not None:
+                    chat_log.write(f"[Error] {format_user_error(pending_error)}")
+                    pending_error = None
                 chat_log.write(f"User: {msg.content}")
+                match_idx = next(
+                    (
+                        idx
+                        for idx, (start_user, _err) in enumerate(failed_turns)
+                        if start_user is not None and start_user == msg
+                    ),
+                    None,
+                )
+                if match_idx is not None:
+                    _, pending_error = failed_turns.pop(match_idx)
             elif isinstance(msg, AssistantMessage):
                 if not msg.content and not msg.interrupted:
                     continue
                 suffix = " [interrupted]" if msg.interrupted else ""
                 chat_log.write(f"Assistant: {msg.content}{suffix}")
 
-        memories = self.harness.get_memories(session_id)
-        traces = self.harness.read_traces(session_id)
-        self._update_inspector_summary(session_id, traces_count=len(traces), memories_count=len(memories))
+        if pending_error is not None:
+            chat_log.write(f"[Error] {format_user_error(pending_error)}")
+        for _start_user, err in failed_turns:
+            chat_log.write(f"[Error] {format_user_error(err)}")
 
-        for mem in memories:
+        self._update_inspector_summary(session_id, state=state)
+
+        if state.active_compaction is not None:
+            comp = state.active_compaction
+            inspector_log.write(
+                f"[compaction:active] mode={comp.mode} trigger={comp.trigger} "
+                f"rev={comp.revision} turns={comp.compacted_turns} "
+                f"tokens={comp.tokens_before}->{comp.tokens_after}"
+            )
+            if comp.summary.strip():
+                inspector_log.write(comp.summary.strip())
+            facts_block = comp.deterministic_facts.render()
+            if facts_block:
+                inspector_log.write(facts_block)
+
+        for todo in state.todos:
+            tid = str(todo.get("id") or "?")
+            status = str(todo.get("status") or "open")
+            title = str(todo.get("title") or "")
+            inspector_log.write(f"[todo] [{status}] {tid}: {title}")
+
+        for mem in state.memories:
             inspector_log.write(f"[memory] {mem.content} (source={mem.source})")
 
         for rec in traces:
@@ -270,28 +349,23 @@ class SmallestAgentApp(App[None]):
                     inspector_log.write(f"[error] code={err.code} message={err.message}")
 
         running_tag = "Running" if session_id in self._active_streams else "Ready"
-        status_bar.update(f"Session: {session_id[:8]} | Status: {running_tag}")
+        self._render_status_bar(session_id, running_tag, state=state)
 
     def _update_inspector_summary(
         self,
         session_id: str,
         *,
-        traces_count: int | None = None,
-        memories_count: int | None = None,
-    ) -> None:
-        t_count = (
-            traces_count
-            if traces_count is not None
-            else len(self.harness.read_traces(session_id))
-        )
-        m_count = (
-            memories_count
-            if memories_count is not None
-            else len(self.harness.get_memories(session_id))
-        )
+        state: SessionStateSummary | None = None,
+    ) -> SessionStateSummary:
+        resolved = state if state is not None else self.harness.get_session_state(session_id)
+        pct = _format_ctx_pct(resolved.usage_ratio)
+        open_todos = sum(1 for item in resolved.todos if item.get("status") == "open")
         self.query_one("#inspector-summary", Static).update(
-            f"Traces: {t_count} | Memories: {m_count}"
+            f"Ctx: {pct}% | Compactions: {resolved.compaction_count} | "
+            f"Todos: {open_todos} open | Memories: {len(resolved.memories)} | "
+            f"Traces: {resolved.traces_count}"
         )
+        return resolved
 
     async def create_session(self, title: str = "") -> str:
         """Create a new session, switch to it, and refresh UI panes."""
@@ -312,16 +386,11 @@ class SmallestAgentApp(App[None]):
 
     def action_interrupt(self) -> None:
         stream = self._active_streams.get(self.current_session_id)
-        status_bar = self.query_one("#status-bar", Static)
         if stream is not None:
             stream.cancel("用户中断")
-            status_bar.update(
-                f"Session: {self.current_session_id[:8]} | Cancelling (用户中断)..."
-            )
+            self._render_status_bar(self.current_session_id, "Cancelling (用户中断)...")
         else:
-            status_bar.update(
-                f"Session: {self.current_session_id[:8]} | No active turn to stop"
-            )
+            self._render_status_bar(self.current_session_id, "No active turn to stop")
 
     @on(Button.Pressed, "#new-session-btn")
     async def _on_new_session_pressed(self) -> None:
@@ -352,8 +421,8 @@ class SmallestAgentApp(App[None]):
             return
         target_sid = self.current_session_id
         if target_sid in self._active_streams:
-            self.query_one("#status-bar", Static).update(
-                f"Session: {target_sid[:8]} | Busy (press Ctrl+X or Stop to interrupt)"
+            self._render_status_bar(
+                target_sid, "Busy (press Ctrl+X or Stop to interrupt)"
             )
             return
         chat_input.value = ""
@@ -366,13 +435,12 @@ class SmallestAgentApp(App[None]):
 
         chat_log = self.query_one("#chat-log", RichLog)
         streaming_preview = self.query_one("#streaming-preview", Static)
-        status_bar = self.query_one("#status-bar", Static)
         inspector_thought = self.query_one("#inspector-thought", Static)
         inspector_log = self.query_one("#inspector-log", RichLog)
 
         if session_id == self.current_session_id:
             chat_log.write(f"User: {user_input}")
-            status_bar.update(f"Session: {session_id[:8]} | Status: Running")
+            self._render_status_bar(session_id, "Running")
 
         thought_buf = ""
         text_buf = ""
@@ -393,9 +461,7 @@ class SmallestAgentApp(App[None]):
                     saw_thought_delta = False
                     saw_text_delta = False
                     if is_visible:
-                        status_bar.update(
-                            f"Session: {session_id[:8]} | Status: Running (step {event.step})"
-                        )
+                        self._render_status_bar(session_id, f"Running (step {event.step})")
                 elif isinstance(event, ThinkingDeltaEvent):
                     saw_thought_delta = True
                     thought_buf += event.delta
@@ -428,28 +494,32 @@ class SmallestAgentApp(App[None]):
                         inspector_log.write(_format_tool_end_line(event))
                 elif isinstance(event, ContextCompactedEvent):
                     if is_visible:
+                        state = self.harness.get_session_state(session_id)
                         chat_log.write(format_compaction_chat_divider(event))
                         inspector_log.write(format_compaction_inspector_line(event))
+                        self._render_status_bar(session_id, "Running (compacted)", state=state)
+                        self._update_inspector_summary(session_id, state=state)
                 elif isinstance(event, TurnEndEvent):
                     if is_visible:
+                        state = self.harness.get_session_state(session_id)
                         inspector_thought.update("")
                         streaming_preview.update("")
                         err = event.error or event.result.error
                         if err is not None:
                             chat_log.write(f"[Error] {format_user_error(err)}")
                             inspector_log.write(f"[error] code={err.code} message={err.message}")
-                            status_bar.update(
-                                f"Session: {session_id[:8]} | "
-                                f"Status: {event.result.status} ({err.code}) | "
-                                f"Steps: {event.result.steps_executed}"
+                            self._render_status_bar(
+                                session_id,
+                                f"{event.result.status} ({err.code}) | Steps: {event.result.steps_executed}",
+                                state=state,
                             )
                         else:
-                            status_bar.update(
-                                f"Session: {session_id[:8]} | "
-                                f"Status: {event.result.status} | "
-                                f"Steps: {event.result.steps_executed}"
+                            self._render_status_bar(
+                                session_id,
+                                f"{event.result.status} | Steps: {event.result.steps_executed}",
+                                state=state,
                             )
-                        self._update_inspector_summary(session_id)
+                        self._update_inspector_summary(session_id, state=state)
         finally:
             await stream.aclose()
             self._active_streams.pop(session_id, None)

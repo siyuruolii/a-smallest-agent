@@ -573,3 +573,18 @@ class ContextSnapshot(BaseModel, frozen=True):
     usage_ratio: float = 0.0
     active_compaction: CompactionEntry | None = None
     compaction_event: ContextCompactedEvent | None = None
+
+
+class SessionStateSummary(BaseModel, frozen=True):
+    """Read-only aggregated session state view for UI panes and CLI inspection."""
+
+    session_id: str
+    title: str = ""
+    estimated_tokens: int = 0
+    context_window_tokens: int = 128000
+    usage_ratio: float = 0.0
+    compaction_count: int = 0
+    active_compaction: CompactionEntry | None = None
+    todos: list[dict[str, Any]] = Field(default_factory=list)
+    memories: list[MemoryEntry] = Field(default_factory=list)
+    traces_count: int = 0

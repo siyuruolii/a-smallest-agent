@@ -16,7 +16,7 @@ from smallest_agent.harness import AgentHarness, TurnStream
 from smallest_agent.llm.base import ProviderError
 from smallest_agent.llm.fake_adapter import FakeAdapter
 from smallest_agent.runtime.tracer import DELTA_EVENT_TYPES, Tracer
-from smallest_agent.session.store import SessionStore
+from smallest_agent.session.store import PersistedSessionState, SessionStore
 from smallest_agent.tools import (
     AgentTool,
     ToolArgs,
@@ -32,10 +32,12 @@ from smallest_agent.types import (
     AssistantMessage,
     CompactionEntry,
     ContextCompactedEvent,
+    DeterministicFacts,
     LLMRequest,
     MemoryEntry,
     MessageEntry,
     SessionHeaderEntry,
+    SessionStateSummary,
     TextDelta,
     ThinkingDelta,
     TokenUsage,
@@ -772,3 +774,114 @@ async def test_turn_stream_emits_context_compacted_before_turn_end_and_traces(tm
     assert "context_compacted" in trace_types
     assert trace_types.index("context_compacted") < len(trace_types) - 1
     assert trace_types[-1] == "turn_end"
+
+
+async def test_session_state_aggregation_and_non_mutating_inspect(tmp_path: Path) -> None:
+    cfg = load_config(
+        openai_api_key="sk-test",
+        context_window_tokens=8000,
+        compaction_trigger_ratio=0.75,
+        compaction_low_watermark_ratio=0.50,
+    )
+    adapter_1 = FakeAdapter(
+        steps=[
+            AssistantDone(
+                text="",
+                tool_calls=[
+                    ToolCall(
+                        id="tc_todo_state",
+                        name="todo_add",
+                        arguments={"title": "Keep state intact"},
+                        raw_arguments='{"title":"Keep state intact"}',
+                    )
+                ],
+                finish_reason="tool_calls",
+                usage=TokenUsage(prompt_tokens=100, completion_tokens=20, total_tokens=120),
+            ),
+            AssistantDone(
+                text="Added todo_1.",
+                finish_reason="stop",
+                usage=TokenUsage(prompt_tokens=1500, completion_tokens=100, total_tokens=1600),
+            ),
+        ]
+    )
+    harness_1 = AgentHarness(
+        tmp_path,
+        adapter_1,
+        config=cfg,
+        system_prompt="Frozen State Prompt",
+    )
+    created = harness_1.create_session(title="State Test", session_id="s_state")
+    assert created.system_prompt == "Frozen State Prompt"
+    assert created.context_window_tokens == 8000
+
+    res1, _ = await harness_1.run_turn("s_state", "记住：测试状态聚合")
+    assert res1.status == "completed"
+
+    # Append a CompactionEntry to verify active_compaction & compaction_count aggregation
+    entries_before = harness_1.store.load_entries("s_state")
+    first_kept = next(e.entry_id for e in entries_before if isinstance(e, MessageEntry))
+    comp_entry = CompactionEntry(
+        mode="structured",
+        trigger="threshold",
+        summary=(
+            "## Goal & Constraints\nKeep state.\n\n"
+            "## Decisions & State Evolution\n- None.\n\n"
+            "## Completed Work\n- Added todo.\n\n"
+            "## Active Context & Open Items\n- todo_1."
+        ),
+        deterministic_facts=DeterministicFacts(todo_refs=["todo_1 [open]: Keep state intact"]),
+        first_kept_entry_id=first_kept,
+        compacted_count=0,
+        compacted_turns=0,
+        revision=1,
+        tokens_before=1600,
+        tokens_after=600,
+    )
+    harness_1.store.append_entry("s_state", comp_entry)
+
+    persisted = harness_1.store.load_session_state("s_state")
+    assert isinstance(persisted, PersistedSessionState)
+    assert persisted.header is not None
+    assert persisted.header.system_prompt == "Frozen State Prompt"
+    assert len(persisted.compactions) == 1
+    assert persisted.active_compaction == comp_entry
+    assert len(persisted.memories) == 2
+    assert len(persisted.todos) == 1
+    assert persisted.todos[0]["id"] == "todo_1"
+    assert persisted.todos[0]["title"] == "Keep state intact"
+    assert persisted.todos[0]["status"] == "open"
+
+    with pytest.raises(ValueError):
+        harness_1.store.load_session_state("../bad")
+
+    # Restart with a fresh harness and inspect get_session_state() BEFORE running the next turn.
+    adapter_2 = FakeAdapter(steps=[AssistantDone(text="Resumed ok.", finish_reason="stop")])
+    harness_2 = AgentHarness(tmp_path, adapter_2, config=cfg, system_prompt="Other Prompt")
+
+    summary = harness_2.get_session_state("s_state")
+    assert isinstance(summary, SessionStateSummary)
+    assert summary.session_id == "s_state"
+    assert summary.title == "State Test"
+    assert summary.context_window_tokens == 8000
+    assert summary.estimated_tokens > 0
+    assert 0.0 < summary.usage_ratio < 1.0
+    assert summary.compaction_count == 1
+    assert summary.active_compaction == comp_entry
+    assert summary.todos == persisted.todos
+    assert len(summary.memories) == 2
+    assert summary.traces_count == len(harness_2.read_traces("s_state"))
+
+    # Inspecting state MUST NOT mutate _seen_sessions or falsely clear is_resume!
+    assert "s_state" not in harness_2._seen_sessions
+    res2, _ = await harness_2.run_turn("s_state", "Next question after inspect")
+    assert res2.status == "completed"
+    sent_user = adapter_2.requests[0].messages[-1]
+    assert isinstance(sent_user, UserMessage)
+    assert any("[Todos]" in r and "todo_1: Keep state intact" in r for r in sent_user.reminders)
+
+    # Non-existent session returns clean empty summary without creating disk files
+    missing = harness_2.get_session_state("does-not-exist")
+    assert missing.estimated_tokens == 0
+    assert missing.usage_ratio == 0.0
+    assert not harness_2.store.session_exists("does-not-exist")

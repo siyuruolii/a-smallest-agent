@@ -7,10 +7,11 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from pydantic import TypeAdapter
+from pydantic import BaseModel, Field, TypeAdapter
 
 from smallest_agent.types import (
     CompactionEntry,
+    MemoryEntry,
     Message,
     MessageEntry,
     SessionEntry,
@@ -34,6 +35,23 @@ def _validate_session_id(session_id: str) -> str:
     ):
         raise ValueError(f"Invalid session_id '{session_id}' for session storage.")
     return stripped
+
+
+class PersistedSessionState(BaseModel, frozen=True):
+    """Aggregated read-only snapshot of a session's `session.jsonl` and `todos.json`."""
+
+    session_id: str
+    header: SessionHeaderEntry | None = None
+    entries: list[SessionEntry] = Field(default_factory=list)
+    messages: list[MessageEntry] = Field(default_factory=list)
+    compactions: list[CompactionEntry] = Field(default_factory=list)
+    memories: list[MemoryEntry] = Field(default_factory=list)
+    todos: list[dict[str, Any]] = Field(default_factory=list)
+
+    @property
+    def active_compaction(self) -> CompactionEntry | None:
+        """Return the latest persisted `CompactionEntry`, if any."""
+        return self.compactions[-1] if self.compactions else None
 
 
 class SessionStore:
@@ -118,6 +136,34 @@ class SessionStore:
         else:
             return []
         return [dict(item) for item in items if isinstance(item, dict)]
+
+    def load_session_state(self, session_id: str) -> PersistedSessionState:
+        """Aggregate `session.jsonl` entries and read-only `todos.json` for `session_id`."""
+        valid_id = _validate_session_id(session_id)
+        entries = self.load_entries(valid_id)
+        header: SessionHeaderEntry | None = None
+        messages: list[MessageEntry] = []
+        compactions: list[CompactionEntry] = []
+        memories: list[MemoryEntry] = []
+        for entry in entries:
+            if isinstance(entry, SessionHeaderEntry) and header is None:
+                header = entry
+            elif isinstance(entry, MessageEntry):
+                messages.append(entry)
+            elif isinstance(entry, CompactionEntry):
+                compactions.append(entry)
+            elif isinstance(entry, MemoryEntry):
+                memories.append(entry)
+        todos = self.load_todos_snapshot(valid_id)
+        return PersistedSessionState(
+            session_id=valid_id,
+            header=header,
+            entries=entries,
+            messages=messages,
+            compactions=compactions,
+            memories=memories,
+            todos=todos,
+        )
 
     def list_sessions(self) -> list[SessionHeaderEntry]:
         """List all persisted sessions sorted from newest to oldest."""

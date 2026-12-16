@@ -17,6 +17,7 @@ from smallest_agent.types import (
     AgentEvent,
     AssistantEndEvent,
     AssistantMessage,
+    CompactionEntry,
     ContextCompactedEvent,
     MessageEntry,
     StepStartEvent,
@@ -29,7 +30,10 @@ from smallest_agent.types import (
     UserMessage,
 )
 from smallest_agent.ui._demo import create_demo_adapter
-from smallest_agent.ui.errors import format_user_error
+from smallest_agent.ui.errors import (
+    format_compaction_entry_chat_divider,
+    format_user_error,
+)
 
 InputReader = Callable[[str], Awaitable[str]]
 OutputWriter = Callable[[str], None]
@@ -40,6 +44,7 @@ _HELP_TEXT = (
     "  /sessions            List persisted sessions (* = active)\n"
     "  /switch <session_id> Switch to an existing session\n"
     "  /history             Show user/assistant chat history for active session\n"
+    "  /status              Show context usage, compactions, todos, memories, and traces\n"
     "  /help                Show this help message\n"
     "  /exit, /quit         Exit the CLI"
 )
@@ -316,11 +321,14 @@ def _handle_command(
         return arg, False
 
     if cmd == "/history":
-        history = harness.get_chat_history(current_session_id)
+        history = harness.get_chat_history(current_session_id, include_compaction=True)
         if not history:
             write("(no messages)\n")
             return current_session_id, False
         for entry in history:
+            if isinstance(entry, CompactionEntry):
+                write(f"{format_compaction_entry_chat_divider(entry)}\n")
+                continue
             if not isinstance(entry, MessageEntry):
                 continue
             msg = entry.message
@@ -331,6 +339,18 @@ def _handle_command(
                     continue
                 suffix = " [interrupted]" if msg.interrupted else ""
                 write(f"[assistant] {msg.content}{suffix}\n")
+        return current_session_id, False
+
+    if cmd == "/status":
+        state = harness.get_session_state(current_session_id)
+        pct = max(0, round(state.usage_ratio * 100))
+        open_todos = sum(1 for item in state.todos if item.get("status") == "open")
+        write(
+            f"Session: {state.session_id} | Title: {state.title or '(untitled)'} | "
+            f"Ctx: {pct}% ({state.estimated_tokens}/{state.context_window_tokens}) | "
+            f"Compactions: {state.compaction_count} | Todos: {open_todos} open ({len(state.todos)} total) | "
+            f"Memories: {len(state.memories)} | Traces: {state.traces_count}\n"
+        )
         return current_session_id, False
 
     write(f"Unknown command: {cmd}. Type /help for available commands.\n")

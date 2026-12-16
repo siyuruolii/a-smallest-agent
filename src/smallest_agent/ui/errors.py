@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from smallest_agent.types import ContextCompactedEvent, ErrorInfo
+from smallest_agent.types import CompactionEntry, ContextCompactedEvent, ErrorInfo
 
 _ERROR_EXPLANATIONS: dict[str, str] = {
     "CONTEXT_OVERFLOW_COMPACTION_FAILED": (
@@ -54,10 +54,49 @@ def format_compaction_inspector_line(event: ContextCompactedEvent) -> str:
     )
 
 
+def _format_compaction_divider(
+    *,
+    mode: str,
+    revision: int,
+    trigger: str,
+    compacted_turns: int,
+    tokens_before: int,
+    tokens_after: int,
+    fallback_reason: str | None,
+) -> str:
+    label = (
+        f"structured #{revision}"
+        if mode == "structured"
+        else f"sliding_window fallback #{revision}"
+    )
+    reason = f" | {fallback_reason}" if fallback_reason else ""
+    return (
+        f"--- [Compacted: {label} | trigger={trigger} | "
+        f"turns={compacted_turns} | {tokens_before} -> {tokens_after} tokens{reason}] ---"
+    )
+
+
 def format_compaction_chat_divider(event: ContextCompactedEvent) -> str:
     """Format a concise chat-log divider line for `ContextCompactedEvent`."""
-    reason = f" | {event.fallback_reason}" if event.fallback_reason else ""
-    return (
-        f"--- [Compacted: {event.mode} #{event.revision} | trigger={event.trigger} | "
-        f"{event.tokens_before} -> {event.tokens_after} tokens{reason}] ---"
+    return _format_compaction_divider(
+        mode=event.mode,
+        revision=event.revision,
+        trigger=event.trigger,
+        compacted_turns=event.compacted_turns,
+        tokens_before=event.tokens_before,
+        tokens_after=event.tokens_after,
+        fallback_reason=event.fallback_reason,
+    )
+
+
+def format_compaction_entry_chat_divider(entry: CompactionEntry) -> str:
+    """Format a concise chat-log divider line for a persisted `CompactionEntry`."""
+    return _format_compaction_divider(
+        mode=entry.mode,
+        revision=entry.revision,
+        trigger=entry.trigger,
+        compacted_turns=entry.compacted_turns,
+        tokens_before=entry.tokens_before,
+        tokens_after=entry.tokens_after,
+        fallback_reason=entry.fallback_reason,
     )
