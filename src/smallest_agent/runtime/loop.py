@@ -29,6 +29,8 @@ from smallest_agent.types import (
     ThinkingDelta,
     ThinkingDeltaEvent,
     TokenUsage,
+    ToolApprovalRequestedEvent,
+    ToolApprovalResolvedEvent,
     ToolCall,
     ToolCallDelta,
     ToolCallDeltaEvent,
@@ -49,16 +51,28 @@ PermissionDecision = Literal["ALLOW", "DENY", "ASK"]
 
 
 class ToolPermissionPolicy(Protocol):
-    """Extension seam for Stage 2 permission checks (Slice 2+)."""
+    """Extension seam for Stage 2 permission checks."""
 
     def check(self, tool: AgentTool[Any], args: ToolArgs, ctx: ToolContext) -> PermissionDecision: ...
 
 
 class AllowAllPermissionPolicy:
-    """Default zero-blocking Stage 2 policy for Slice 1."""
+    """Default zero-blocking Stage 2 policy."""
 
     def check(self, tool: AgentTool[Any], args: ToolArgs, ctx: ToolContext) -> PermissionDecision:
         return "ALLOW"
+
+
+class ToolApprovalGate(Protocol):
+    """Extension seam for Stage 2 HITL approval on ASK permission decisions."""
+
+    async def request_approval(
+        self,
+        tool: AgentTool[Any],
+        args: ToolArgs,
+        call: ToolCall,
+        ctx: ToolContext,
+    ) -> tuple[bool, str | None]: ...
 
 
 _CANCELLED_SENTINEL = object()
@@ -260,18 +274,73 @@ async def _execute_stage3_tool(
                 await exec_task
 
 
+async def _await_approval_with_cancel(
+    approval_gate: ToolApprovalGate,
+    tool: AgentTool[Any],
+    validated_args: ToolArgs,
+    call: ToolCall,
+    tool_ctx: ToolContext,
+    cancel: CancelToken | None,
+) -> tuple[bool, str | None, bool, Exception | None]:
+    """Await Stage 2 HITL approval, racing against CancelToken when provided."""
+    if cancel is not None and cancel.is_cancelled:
+        return False, cancel.reason, True, None
+
+    approval_task = asyncio.create_task(
+        approval_gate.request_approval(tool, validated_args, call, tool_ctx)
+    )
+    cancel_task = asyncio.create_task(cancel.wait()) if cancel is not None else None
+    try:
+        if cancel_task is None or cancel is None:
+            try:
+                approved, reason = await approval_task
+            except Exception as exc:
+                return False, None, False, exc
+            return approved, reason, False, None
+
+        done, _ = await asyncio.wait(
+            {approval_task, cancel_task},
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        if cancel_task in done or cancel.is_cancelled:
+            if not approval_task.done():
+                approval_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await approval_task
+            return False, cancel.reason, True, None
+
+        cancel_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await cancel_task
+        try:
+            approved, reason = approval_task.result()
+        except Exception as exc:
+            return False, None, False, exc
+        return approved, reason, False, None
+    finally:
+        if cancel_task is not None and not cancel_task.done():
+            cancel_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await cancel_task
+        if not approval_task.done():
+            approval_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await approval_task
+
+
 def _prepare_tool_execution(
     registry: ToolRegistry,
     policy: ToolPermissionPolicy,
     call: ToolCall,
     tool_ctx: ToolContext,
     tool_t0: float,
-) -> tuple[AgentTool[Any] | None, ToolArgs | None, ToolResult | None]:
-    """Run Stage 1 (lookup + typed validation) and Stage 2 (permission policy)."""
+) -> tuple[AgentTool[Any] | None, ToolArgs | None, PermissionDecision | None, ToolResult | None]:
+    """Run Stage 1 (lookup + typed validation) and Stage 2 permission policy evaluation."""
     tool = registry.get(call.name)
     if tool is None:
         available = ", ".join(registry.list_names()) or "(none)"
         return (
+            None,
             None,
             None,
             ToolResult(
@@ -301,13 +370,14 @@ def _prepare_tool_execution(
                 duration_ms=_elapsed_ms(tool_t0),
             )
         )
-        return tool, None, result
+        return tool, None, None, result
 
     decision = policy.check(tool, validated_args, tool_ctx)
-    if decision == "DENY":
+    if decision not in ("ALLOW", "ASK"):
         return (
             tool,
             validated_args,
+            "DENY",
             ToolResult(
                 tool_call_id=call.id,
                 tool_name=call.name,
@@ -320,7 +390,7 @@ def _prepare_tool_execution(
             ),
         )
 
-    return tool, validated_args, None
+    return tool, validated_args, decision, None
 
 
 async def run_loop(
@@ -330,6 +400,7 @@ async def run_loop(
     cancel: CancelToken | None = None,
     *,
     permission_policy: ToolPermissionPolicy | None = None,
+    approval_gate: ToolApprovalGate | None = None,
     emit_turn_start: bool = True,
 ) -> AsyncIterator[AgentEvent]:
     """Stateless 4-step agent loop yielding symmetric AgentEvent lifecycle events."""
@@ -551,15 +622,18 @@ async def run_loop(
             yield ToolStartEvent(turn_id=ctx.turn_id, step=step, call=call)
             tool_t0 = time.monotonic()
 
-            tool, validated_args, shortcircuit_result = _prepare_tool_execution(
+            tool, validated_args, decision, shortcircuit_result = _prepare_tool_execution(
                 registry=registry,
                 policy=policy,
                 call=call,
                 tool_ctx=ctx.tool_context,
                 tool_t0=tool_t0,
             )
-            if shortcircuit_result is not None or tool is None or validated_args is None:
-                result = shortcircuit_result or ToolResult(
+            was_interrupted = False
+            result: ToolResult | None = shortcircuit_result
+
+            if result is None and (tool is None or validated_args is None):
+                result = ToolResult(
                     tool_call_id=call.id,
                     tool_name=call.name,
                     ok=False,
@@ -568,8 +642,99 @@ async def run_loop(
                     error="Tool execution could not be initialized.",
                     duration_ms=_elapsed_ms(tool_t0),
                 )
-                was_interrupted = False
-            else:
+
+            if result is None and decision == "ASK":
+                assert tool is not None and validated_args is not None
+                if approval_gate is None:
+                    result = ToolResult(
+                        tool_call_id=call.id,
+                        tool_name=call.name,
+                        ok=False,
+                        output="",
+                        error_code="PERMISSION_DENIED",
+                        error=f"Approval required for tool '{call.name}', but no approval gate is configured.",
+                        hint="No approval gate is configured to confirm this action; choose an allowed tool or inform the user.",
+                        duration_ms=_elapsed_ms(tool_t0),
+                    )
+                else:
+                    yield ToolApprovalRequestedEvent(
+                        turn_id=ctx.turn_id,
+                        step=step,
+                        call_id=call.id,
+                        tool_name=call.name,
+                        arguments=validated_args.model_dump(),
+                        raw_arguments=call.raw_arguments,
+                    )
+                    approved, approval_reason, was_interrupted, gate_error = await _await_approval_with_cancel(
+                        approval_gate=approval_gate,
+                        tool=tool,
+                        validated_args=validated_args,
+                        call=call,
+                        tool_ctx=ctx.tool_context,
+                        cancel=cancel,
+                    )
+                    if was_interrupted:
+                        cancel_reason = cancel.reason if cancel is not None else "用户中断"
+                        yield ToolApprovalResolvedEvent(
+                            turn_id=ctx.turn_id,
+                            step=step,
+                            call_id=call.id,
+                            tool_name=call.name,
+                            approved=False,
+                            reason=cancel_reason,
+                        )
+                        result = _interrupted_tool_result(call, cancel_reason, _elapsed_ms(tool_t0))
+                    elif gate_error is not None:
+                        err_reason = f"Approval gate error: {gate_error}"
+                        yield ToolApprovalResolvedEvent(
+                            turn_id=ctx.turn_id,
+                            step=step,
+                            call_id=call.id,
+                            tool_name=call.name,
+                            approved=False,
+                            reason=err_reason,
+                        )
+                        result = ToolResult(
+                            tool_call_id=call.id,
+                            tool_name=call.name,
+                            ok=False,
+                            output="",
+                            error_code="PERMISSION_DENIED",
+                            error=f"Approval gate failed for tool '{call.name}': {gate_error}",
+                            hint="Approval could not be obtained; choose an allowed tool or try again later.",
+                            duration_ms=_elapsed_ms(tool_t0),
+                        )
+                    elif not approved:
+                        yield ToolApprovalResolvedEvent(
+                            turn_id=ctx.turn_id,
+                            step=step,
+                            call_id=call.id,
+                            tool_name=call.name,
+                            approved=False,
+                            reason=approval_reason,
+                        )
+                        result = ToolResult(
+                            tool_call_id=call.id,
+                            tool_name=call.name,
+                            ok=False,
+                            output="",
+                            error_code="USER_REJECTED",
+                            error=approval_reason or f"User rejected execution of tool '{call.name}'.",
+                            hint="User rejected this tool call. Respect the user's decision and do not force-repeat the same call.",
+                            duration_ms=_elapsed_ms(tool_t0),
+                        )
+                    else:
+                        yield ToolApprovalResolvedEvent(
+                            turn_id=ctx.turn_id,
+                            step=step,
+                            call_id=call.id,
+                            tool_name=call.name,
+                            approved=True,
+                            reason=approval_reason,
+                        )
+
+            if result is None:
+                assert tool is not None and validated_args is not None
                 # Stage 3: Controlled execution with timeout and cancellation race
                 timeout_s = tool.timeout_s if tool.timeout_s is not None else ctx.tool_timeout_s
                 result, was_interrupted = await _execute_stage3_tool(

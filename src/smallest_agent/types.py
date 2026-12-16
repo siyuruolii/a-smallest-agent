@@ -394,6 +394,22 @@ class ToolStartEvent(_BaseAgentEvent):
     call: ToolCall
 
 
+class ToolApprovalRequestedEvent(_BaseAgentEvent):
+    type: Literal["tool_approval_requested"] = "tool_approval_requested"
+    call_id: str
+    tool_name: str
+    arguments: dict[str, Any] | None = None
+    raw_arguments: str = ""
+
+
+class ToolApprovalResolvedEvent(_BaseAgentEvent):
+    type: Literal["tool_approval_resolved"] = "tool_approval_resolved"
+    call_id: str
+    tool_name: str
+    approved: bool
+    reason: str | None = None
+
+
 class ToolEndEvent(_BaseAgentEvent):
     type: Literal["tool_end"] = "tool_end"
     call: ToolCall
@@ -413,6 +429,8 @@ AgentEvent = Annotated[
     | ToolCallDeltaEvent
     | AssistantEndEvent
     | ToolStartEvent
+    | ToolApprovalRequestedEvent
+    | ToolApprovalResolvedEvent
     | ToolEndEvent,
     Field(discriminator="type"),
 ]
