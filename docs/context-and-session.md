@@ -373,6 +373,25 @@ TurnStream 拦截（且 _persist_closed_step 因 outcome="error" 未写半截步
 - **为什么 `UserMessage.reminders` 需要持久化**：若只存在内存中而不写入 `session.jsonl`，下一轮重放历史消息时该条 `UserMessage` 的文本就会发生变化，从而击穿前缀缓存。因此将其作为 `UserMessage.reminders` 随 `MessageEntry` 一并追加写入 `session.jsonl`。
 - **UI 过滤隔离**：TUI 聊天主区与 CLI 历史回放仅渲染 `UserMessage.content`，不会把 `<system-reminder>` 或 `<compaction_summary>` 暴露在用户气泡里。
 
+### 6.3 会话记忆文件（`memory.md`）的写入与阈值召回（`session/memory.py`）
+
+对应实现位于 [`src/smallest_agent/session/memory.py`](../src/smallest_agent/session/memory.py)、[`src/smallest_agent/session/store.py`](../src/smallest_agent/session/store.py) 与 [`src/smallest_agent/turn_stream.py`](../src/smallest_agent/turn_stream.py)：
+
+1. **独立存储与人工可编辑格式**：
+   - 会话记忆独立存储在 `<cwd>/.smallest-agent/sessions/<session_id>/memory.md`，按 `session_id` 隔离，不再混写入 `session.jsonl`。
+   - 用户可直接编辑增删改条目、标题或 HTML 注释；无前缀的普通 Markdown 列表行（如 `- 偏好用 uv 跑测试`）也可被 `parse_memory_markdown()` 解析，自动追加写入采用原子替换并保留用户原有内容。
+   - **职责分层**：`memory.md` 仅保存用户事实与偏好；任务待办由 `todos.json` 维护，已读文件/路径/工具键值锚点由压缩尾部 `DeterministicFacts` 承接。
+2. **写入时机与提取规则（每轮收尾阶段）**：
+   - 触发位置：位于 `TurnStream._drive()` 收到本轮终态 `TurnResult` 之后、执行轮次间压缩与发出 `TurnEndEvent` 之前，以 best-effort 方式调用 `LightweightMemoryManager.record_turn()`（失败不阻断主对话）。
+   - 提取规则：仅当 `TurnResult.status` 不为 `error` 且不为 `interrupted` 时，检查 `user_input` 是否包含记忆线索词（中文如 `记住`、`偏好`、`以后`、`我是`、`我叫`、`习惯`、`别忘了`、`务必`；英文如 `remember`、`prefer`、`preference`、`always`、`from now on`、`my name is`、`i am` / `i'm`）。命中后按归一化文本去重并截断（默认 `max_content_chars=280`），以 `- [user_input | <ISO-timestamp>] <content>` 原子追加写入 `memory.md`。
+3. **召回时机与阈值算法（每轮执行前）**：
+   - 触发位置：位于 `TurnStream._prepare_turn_context()` 获取当前会话锁并确保 `SessionHeaderEntry` 存在之后、构建当轮 `UserMessage` 与 `AgentContext` 之前，调用 `LightweightMemoryManager.recall(session_id, user_input, store=self._store)`。
+   - 评分与截断：
+     1. 解析 `memory.md` 并按归一化文本去重（后出现条目覆盖前一条重复项）；
+     2. 对 `user_input` 与每条 `MemoryItem.content` 提取去噪关键词（过滤英文停用词，中文按虚词切分后提取双字 bigram 并过滤常见套话）；
+     3. 计算重合系数 `score = len(matched) / min(len(query_tokens), len(mem_tokens))`，严格过滤 `score >= MEMORY_RECALL_MIN_SCORE`（默认 `0.25`），按 `(score, len(matched), idx)` 降序返回最多 `MEMORY_RECALL_TOP_K`（默认 `5`）条；
+     4. 无重合或未达阈值直接返回 `[]`，不注入无关记忆；召回结果同步写入 `TurnStartEvent.recalled_memories` 供 UI 与 `traces.jsonl` 记录。
+
 ---
 
 ## 7. Session 持久化与 TUI 重建设计（`session/store.py` & `ui/tui_views.py`）
