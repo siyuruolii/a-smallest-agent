@@ -11,16 +11,22 @@ from textual.containers import Horizontal, Vertical
 from textual.screen import ModalScreen
 from textual.widgets import Button, Footer, Header, Input, Static
 
-from smallest_agent.config import PROVIDER_PRESETS, get_provider_preset
+from smallest_agent.config import (
+    PROVIDER_PRESETS,
+    ModelProfile,
+    get_provider_preset,
+    mask_secret,
+)
 from smallest_agent.ui._config_shared import (
     format_override_notice,
     load_config_form_defaults,
     submit_config_form,
 )
+from smallest_agent.ui.tui_views import AgentInput
 
 
 class ConfigModalScreen(ModalScreen[bool]):
-    """Centered modal dialog for first-run onboarding and runtime settings edits."""
+    """Centered modal dialog for onboarding, global settings, or named profile editing."""
 
     BINDINGS = [
         Binding("escape", "cancel", "Cancel", priority=True),
@@ -69,7 +75,16 @@ class ConfigModalScreen(ModalScreen[bool]):
     #preset-row Button {
         margin-right: 1;
     }
-    #model-ctx-row {
+    #profile-url-row, #model-ctx-row {
+        height: auto;
+    }
+    #profile-col {
+        width: 1fr;
+        height: auto;
+        margin-right: 1;
+    }
+    #url-col {
+        width: 2fr;
         height: auto;
     }
     #model-col {
@@ -101,18 +116,52 @@ class ConfigModalScreen(ModalScreen[bool]):
         cwd: Path | None = None,
         config_path: Path | None = None,
         onboarding: bool = False,
+        profile: ModelProfile | None = None,
+        show_profile_name: bool = False,
+        activate: bool = True,
     ) -> None:
         super().__init__()
         self._cwd = cwd
         self._config_path = config_path
         self._onboarding = onboarding
+        self._profile = profile
+        self._show_profile_name = show_profile_name or (profile is not None)
+        self._activate = activate
+        self.saved_profile_name: str | None = None
         self._defaults = load_config_form_defaults(cwd=cwd, config_path=config_path)
 
     def compose(self) -> ComposeResult:
-        title = "首次使用初始化配置" if self._onboarding else "Agent 配置"
-        if self._defaults.has_existing_key:
+        if self._onboarding:
+            title = "首次使用初始化配置"
+        elif self._profile is not None:
+            title = f"编辑模型配置：{self._profile.name}"
+        elif self._show_profile_name:
+            title = "新增模型配置"
+        else:
+            title = "Agent 配置"
+
+        if self._profile is not None:
+            has_existing_key = True
+            masked_key = mask_secret(self._profile.api_key)
+            initial_base_url = self._profile.base_url or ""
+            initial_model = self._profile.model
+            initial_ctx = str(self._profile.context_window_tokens)
+        elif self._show_profile_name:
+            has_existing_key = False
+            masked_key = "(未配置)"
+            initial_base_url = ""
+            initial_model = "gpt-4o-mini"
+            initial_ctx = "128000"
+        else:
+            has_existing_key = self._defaults.has_existing_key
+            masked_key = self._defaults.masked_existing_key
+            initial_base_url = self._defaults.base_url
+            initial_model = self._defaults.model
+            initial_ctx = self._defaults.context_window_tokens
+
+        if has_existing_key:
             key_label = "API Key（已配置，留空则保持不变）："
-            key_placeholder = f"已配置 ({self._defaults.masked_existing_key})，留空保持不变"
+            key_placeholder = f"已配置 ({masked_key})，留空保持不变"
         else:
             key_label = "API Key（必填）："
             key_placeholder = "sk-..."
@@ -137,29 +186,49 @@ class ConfigModalScreen(ModalScreen[bool]):
                     yield Button(preset.label, id=f"preset-{preset.id}")
 
             yield Static(key_label, classes="cfg-label", markup=False)
-            yield Input(
+            yield AgentInput(
                 value="",
                 placeholder=key_placeholder,
                 password=True,
                 id="cfg-api-key",
             )
-            yield Static("Base URL（可选，留空使用默认端点）：", classes="cfg-label", markup=False)
-            yield Input(
-                value=self._defaults.base_url,
-                placeholder="https://api.openai.com/v1",
-                id="cfg-base-url",
-            )
+            if self._show_profile_name:
+                yield Static(
+                    "配置档名称 / Base URL（可选）：",
+                    classes="cfg-label",
+                    markup=False,
+                )
+                with Horizontal(id="profile-url-row"):
+                    with Vertical(id="profile-col"):
+                        yield AgentInput(
+                            value=self._profile.name if self._profile is not None else "",
+                            placeholder="例如 deepseek",
+                            id="cfg-profile-name",
+                        )
+                    with Vertical(id="url-col"):
+                        yield AgentInput(
+                            value=initial_base_url,
+                            placeholder="https://api.openai.com/v1",
+                            id="cfg-base-url",
+                        )
+            else:
+                yield Static("Base URL（可选，留空使用默认端点）：", classes="cfg-label", markup=False)
+                yield AgentInput(
+                    value=initial_base_url,
+                    placeholder="https://api.openai.com/v1",
+                    id="cfg-base-url",
+                )
             yield Static("Model / Context Window：", classes="cfg-label", markup=False)
             with Horizontal(id="model-ctx-row"):
                 with Vertical(id="model-col"):
-                    yield Input(
-                        value=self._defaults.model,
+                    yield AgentInput(
+                        value=initial_model,
                         placeholder="gpt-4o-mini",
                         id="cfg-model",
                     )
                 with Vertical(id="ctx-col"):
-                    yield Input(
-                        value=self._defaults.context_window_tokens,
+                    yield AgentInput(
+                        value=initial_ctx,
                         placeholder="128000",
                         id="cfg-context-window",
                     )
@@ -169,7 +238,10 @@ class ConfigModalScreen(ModalScreen[bool]):
                 yield Button(cancel_label, id="cfg-cancel-btn")
 
     def on_mount(self) -> None:
-        self.query_one("#cfg-api-key", Input).focus()
+        if self._show_profile_name and self._profile is None:
+            self.query_one("#cfg-profile-name", Input).focus()
+        else:
+            self.query_one("#cfg-api-key", Input).focus()
 
     def action_cancel(self) -> None:
         self.dismiss(False)
@@ -181,23 +253,41 @@ class ConfigModalScreen(ModalScreen[bool]):
         self.query_one("#cfg-base-url", Input).value = preset.base_url or ""
         self.query_one("#cfg-model", Input).value = preset.default_model
         self.query_one("#cfg-context-window", Input).value = str(preset.context_window_tokens)
+        if self._show_profile_name and self._profile is None:
+            profile_inp = self.query_one("#cfg-profile-name", Input)
+            if not profile_inp.value.strip():
+                profile_inp.value = preset.id
         self.query_one("#config-error", Static).update("")
         self.query_one("#cfg-api-key", Input).focus()
 
     def _save(self) -> None:
         error_view = self.query_one("#config-error", Static)
+        has_existing = (
+            True if self._profile is not None
+            else (False if self._show_profile_name else self._defaults.has_existing_key)
+        )
+        profile_name = (
+            self.query_one("#cfg-profile-name", Input).value
+            if self._show_profile_name
+            else None
+        )
         try:
             submit_config_form(
                 raw_api_key=self.query_one("#cfg-api-key", Input).value,
                 raw_base_url=self.query_one("#cfg-base-url", Input).value,
                 raw_model=self.query_one("#cfg-model", Input).value,
                 raw_context_window=self.query_one("#cfg-context-window", Input).value,
-                has_existing_key=self._defaults.has_existing_key,
+                has_existing_key=has_existing,
                 config_path=self._config_path,
+                profile_name=profile_name,
+                original_profile_name=self._profile.name if self._profile is not None else None,
+                activate=self._activate,
+                existing_api_key=self._profile.api_key if self._profile is not None else None,
             )
         except (ValueError, OSError) as exc:
             error_view.update(f"校验失败：{exc}")
             return
+        self.saved_profile_name = profile_name.strip() if profile_name is not None else None
         self.dismiss(True)
 
     @on(Button.Pressed)

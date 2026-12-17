@@ -15,7 +15,14 @@ from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
 from textual.widgets import Button, Footer, Header, Input, ListView, RichLog, Static
 
-from smallest_agent.config import load_config, needs_initial_setup
+from smallest_agent.config import (
+    ModelProfile,
+    load_config,
+    load_config_for_profile,
+    load_model_profiles,
+    needs_initial_setup,
+    overridden_global_keys,
+)
 from smallest_agent.harness import AgentHarness, TurnStream
 from smallest_agent.types import (
     AssistantEndEvent,
@@ -38,7 +45,9 @@ from smallest_agent.ui.errors import (
     format_tool_end_line,
     format_user_error,
 )
+from smallest_agent.ui.models_tui import ModelsModalScreen
 from smallest_agent.ui.tui_views import (
+    AgentInput,
     SessionListItem,
     format_ctx_pct,
     populate_session_view,
@@ -55,6 +64,7 @@ class SmallestAgentApp(App[None]):
     BINDINGS = [
         Binding("ctrl+n", "new_session", "New Session", priority=True),
         Binding("ctrl+comma", "open_settings", "Settings", priority=True),
+        Binding("f2", "open_models", "Models", priority=True),
         Binding("ctrl+x", "interrupt", "Stop Turn", priority=True),
         Binding("ctrl+q", "quit", "Quit", priority=True),
     ]
@@ -84,7 +94,7 @@ class SmallestAgentApp(App[None]):
         text-style: bold;
         padding: 0 0 1 0;
     }
-    #new-session-btn, #settings-btn {
+    #new-session-btn, #settings-btn, #models-btn {
         width: 100%;
         margin-bottom: 1;
     }
@@ -135,6 +145,7 @@ class SmallestAgentApp(App[None]):
         session_id: str | None = None,
         demo: bool = False,
         config_path: Path | None = None,
+        profile: str | None = None,
     ) -> None:
         super().__init__()
         self._cwd = cwd
@@ -143,11 +154,22 @@ class SmallestAgentApp(App[None]):
         self._injected_harness = harness is not None
         self._needs_onboarding = False
         self._setup_cancelled = False
+        self._active_profile_name: str | None = None
         if harness is not None:
             self.harness = harness
         else:
-            config = load_config(cwd=cwd, config_path=config_path)
-            self._needs_onboarding = (not demo) and needs_initial_setup(config)
+            config = load_config(cwd=cwd, config_path=config_path, profile=profile)
+            self._needs_onboarding = (not demo) and (profile is None) and needs_initial_setup(config)
+            if not demo:
+                if profile is not None:
+                    matched = load_model_profiles(config_path=config_path).find(profile)
+                    self._active_profile_name = matched.name if matched is not None else profile
+                elif not self._needs_onboarding and not overridden_global_keys(
+                    cwd=cwd, config_path=config_path
+                ):
+                    self._active_profile_name = load_model_profiles(
+                        config_path=config_path
+                    ).active_profile
             if demo:
                 self.harness = AgentHarness.from_config(
                     config,
@@ -160,6 +182,7 @@ class SmallestAgentApp(App[None]):
         self.current_session_id: str = ""
         self._active_streams: dict[str, TurnStream] = {}
         self._startup_error: Exception | None = None
+        self._active_models_modal: ModelsModalScreen | None = None
 
     def compose(self) -> ComposeResult:
         yield Header(show_clock=False)
@@ -168,6 +191,7 @@ class SmallestAgentApp(App[None]):
                 yield Static("Sessions", classes="pane-title")
                 yield Button("+ New Session", id="new-session-btn", variant="primary")
                 yield Button("Settings", id="settings-btn")
+                yield Button("Models", id="models-btn")
                 yield ListView(id="session-list")
             with Vertical(id="chat-pane"):
                 yield Static("Chat", classes="pane-title")
@@ -175,7 +199,7 @@ class SmallestAgentApp(App[None]):
                 yield Static("", id="streaming-preview", markup=False)
                 yield Static("Status: Ready", id="status-bar", markup=False)
                 with Horizontal(id="input-bar"):
-                    yield Input(placeholder="Message agent...", id="chat-input")
+                    yield AgentInput(placeholder="Message agent...", id="chat-input")
                     yield Button("Send", id="send-btn", variant="success")
                     yield Button("Stop", id="stop-btn", variant="error")
             with Vertical(id="inspector-pane"):
@@ -226,14 +250,20 @@ class SmallestAgentApp(App[None]):
             self.exit(return_code=1)
 
     def _has_modal_open(self) -> bool:
-        return isinstance(self.screen, ConfigModalScreen) or len(self.screen_stack) > 1
+        return (
+            isinstance(self.screen, (ConfigModalScreen, ModelsModalScreen))
+            or len(self.screen_stack) > 1
+        )
 
     def _refresh_subtitle(self) -> None:
-        self.sub_title = (
-            "[demo] offline mode"
-            if self._demo
-            else f"Model: {self.harness.config.openai_model}"
-        )
+        if self._demo:
+            self.sub_title = "[demo] offline mode"
+        elif self._active_profile_name:
+            self.sub_title = (
+                f"Model: {self.harness.config.openai_model} ({self._active_profile_name})"
+            )
+        else:
+            self.sub_title = f"Model: {self.harness.config.openai_model}"
 
     async def _on_onboarding_closed(self, saved: bool | None) -> None:
         if saved:
@@ -241,6 +271,12 @@ class SmallestAgentApp(App[None]):
                 new_cfg = load_config(cwd=self._cwd, config_path=self._config_path)
                 self.harness.reload_config(new_cfg)
                 self._needs_onboarding = False
+                if not overridden_global_keys(cwd=self._cwd, config_path=self._config_path):
+                    self._active_profile_name = load_model_profiles(
+                        config_path=self._config_path
+                    ).active_profile
+                else:
+                    self._active_profile_name = None
                 await self._initialize_initial_session()
                 self._safe_update_status_bar(self.current_session_id, "Ready (配置已保存)")
                 self.query_one("#chat-input", Input).focus()
@@ -261,6 +297,12 @@ class SmallestAgentApp(App[None]):
             else:
                 new_cfg = load_config(cwd=self._cwd, config_path=self._config_path)
                 self.harness.reload_config(new_cfg)
+                if not overridden_global_keys(cwd=self._cwd, config_path=self._config_path):
+                    self._active_profile_name = load_model_profiles(
+                        config_path=self._config_path
+                    ).active_profile
+                else:
+                    self._active_profile_name = None
                 self._refresh_subtitle()
                 state = self._update_inspector_summary(self.current_session_id)
                 self._render_status_bar(
@@ -268,6 +310,74 @@ class SmallestAgentApp(App[None]):
                     "Ready (配置已更新)",
                     state=state,
                 )
+        self.query_one("#chat-input", Input).focus()
+
+    def _on_models_closed(self, selected: ModelProfile | None) -> None:
+        modal = self._active_models_modal
+        tracked_name = modal.current_profile_name if modal is not None else self._active_profile_name
+        self._active_models_modal = None
+
+        if selected is not None:
+            if self._demo or self._injected_harness:
+                self._active_profile_name = selected.name
+                self._safe_update_status_bar(
+                    self.current_session_id,
+                    f"已激活模型 {selected.name}（当前为演示/测试模式）",
+                )
+            else:
+                new_cfg, profile = load_config_for_profile(
+                    selected.name,
+                    cwd=self._cwd,
+                    config_path=self._config_path,
+                )
+                self.harness.reload_config(new_cfg)
+                self._active_profile_name = profile.name
+                self._refresh_subtitle()
+                state = self._update_inspector_summary(self.current_session_id)
+                self._render_status_bar(
+                    self.current_session_id,
+                    f"Ready (已切换模型: {profile.name})",
+                    state=state,
+                )
+        elif not (self._demo or self._injected_harness):
+            try:
+                store = load_model_profiles(config_path=self._config_path)
+            except ValueError:
+                store = None
+            if store is not None:
+                if tracked_name is not None and store.find(tracked_name) is not None:
+                    new_cfg, resolved_profile = load_config_for_profile(
+                        tracked_name,
+                        cwd=self._cwd,
+                        config_path=self._config_path,
+                    )
+                    next_profile_name: str | None = resolved_profile.name
+                    should_check_diff = True
+                elif not overridden_global_keys(cwd=self._cwd, config_path=self._config_path):
+                    new_cfg = load_config(cwd=self._cwd, config_path=self._config_path)
+                    next_profile_name = store.active_profile
+                    should_check_diff = True
+                else:
+                    should_check_diff = False
+
+                if should_check_diff:
+                    cfg_changed = (
+                        new_cfg.openai_model != self.harness.config.openai_model
+                        or new_cfg.openai_api_key != self.harness.config.openai_api_key
+                        or new_cfg.openai_base_url != self.harness.config.openai_base_url
+                        or new_cfg.context_window_tokens != self.harness.config.context_window_tokens
+                        or next_profile_name != self._active_profile_name
+                    )
+                    if cfg_changed:
+                        self.harness.reload_config(new_cfg)
+                        self._active_profile_name = next_profile_name
+                        self._refresh_subtitle()
+                        state = self._update_inspector_summary(self.current_session_id)
+                        self._render_status_bar(
+                            self.current_session_id,
+                            "Ready (模型配置已更新)",
+                            state=state,
+                        )
         self.query_one("#chat-input", Input).focus()
 
     def action_open_settings(self) -> None:
@@ -287,6 +397,23 @@ class SmallestAgentApp(App[None]):
             ),
             callback=self._on_settings_closed,
         )
+
+    def action_open_models(self) -> None:
+        if self._has_modal_open():
+            return
+        if self._active_streams:
+            self._safe_update_status_bar(
+                self.current_session_id,
+                "回复进行中，请等待完成或按 Ctrl+X 停止后再切换模型",
+            )
+            return
+        modal = ModelsModalScreen(
+            cwd=self._cwd,
+            config_path=self._config_path,
+            current_profile_name=self._active_profile_name,
+        )
+        self._active_models_modal = modal
+        self.push_screen(modal, callback=self._on_models_closed)
 
     async def _refresh_session_list(self) -> None:
         list_view = self.query_one("#session-list", ListView)
@@ -417,6 +544,10 @@ class SmallestAgentApp(App[None]):
     @on(Button.Pressed, "#settings-btn")
     def _on_settings_pressed(self) -> None:
         self.action_open_settings()
+
+    @on(Button.Pressed, "#models-btn")
+    def _on_models_pressed(self) -> None:
+        self.action_open_models()
 
     @on(Button.Pressed, "#stop-btn")
     def _on_stop_pressed(self) -> None:
@@ -572,6 +703,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--cwd", type=Path, default=None, help="Workspace directory path.")
     parser.add_argument("--session", default=None, help="Initial session ID to resume or create.")
+    parser.add_argument("--profile", default=None, help="Saved model profile name to use.")
     parser.add_argument(
         "--demo",
         action="store_true",
@@ -584,7 +716,12 @@ def main(argv: Sequence[str] | None = None) -> None:
     """Sync TUI entry point."""
     args = _build_arg_parser().parse_args(argv)
     try:
-        app = SmallestAgentApp(cwd=args.cwd, session_id=args.session, demo=args.demo)
+        app = SmallestAgentApp(
+            cwd=args.cwd,
+            session_id=args.session,
+            demo=args.demo,
+            profile=args.profile,
+        )
         app.run()
     except (ValidationError, ValueError, OSError) as exc:
         err = error_info_from_exception(exc, default_code="CONFIG_ERROR")

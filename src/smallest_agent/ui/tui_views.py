@@ -5,7 +5,8 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import Protocol
 
-from textual.widgets import Label, ListItem, RichLog
+from textual import events
+from textual.widgets import Input, Label, ListItem, RichLog
 
 from smallest_agent.harness import AgentHarness
 from smallest_agent.types import (
@@ -29,6 +30,75 @@ from smallest_agent.ui.errors import (
     format_tool_end_line,
     format_user_error,
 )
+
+
+_SYMBOL_KEY_TO_CHAR: dict[str, str] = {
+    # Kitty numeric keypad keys reported without printable characters
+    "add": "+",
+    "subtract": "-",
+    "multiply": "*",
+    "divide": "/",
+    "decimal": ".",
+    "equal": "=",
+    # ASCII punctuation keys emitted with `character=None` by Kitty CSI u
+    "ampersand": "&",
+    "apostrophe": "'",
+    "asterisk": "*",
+    "at": "@",
+    "backslash": "\\",
+    "circumflex_accent": "^",
+    "colon": ":",
+    "comma": ",",
+    "dollar_sign": "$",
+    "equals_sign": "=",
+    "exclamation_mark": "!",
+    "full_stop": ".",
+    "grave_accent": "`",
+    "greater_than_sign": ">",
+    "left_curly_bracket": "{",
+    "left_parenthesis": "(",
+    "left_square_bracket": "[",
+    "less_than_sign": "<",
+    "minus": "-",
+    "number_sign": "#",
+    "percent_sign": "%",
+    "plus": "+",
+    "question_mark": "?",
+    "quotation_mark": '"',
+    "right_curly_bracket": "}",
+    "right_parenthesis": ")",
+    "right_square_bracket": "]",
+    "semicolon": ";",
+    "slash": "/",
+    "tilde": "~",
+    "underscore": "_",
+    "vertical_line": "|",
+}
+
+
+def resolve_missing_printable_char(key: str) -> str | None:
+    """Resolve symbol characters dropped by Textual's Kitty keyboard protocol parser."""
+    base = key[6:] if key.startswith("shift+") else key
+    return _SYMBOL_KEY_TO_CHAR.get(base)
+
+
+class AgentInput(Input):
+    """`Input` subclass restoring numpad and Kitty CSI u punctuation keys on Windows."""
+
+    async def _on_key(self, event: events.Key) -> None:
+        if not event.is_printable:
+            fallback_char = resolve_missing_printable_char(event.key)
+            if fallback_char is not None:
+                self._restart_blink()
+                event.stop()
+                selection = self.selection
+                if selection.is_empty:
+                    self.insert_text_at_cursor(fallback_char)
+                else:
+                    self.replace(fallback_char, *selection)
+                event.prevent_default()
+                return
+        await super()._on_key(event)
 
 
 class SessionListItem(ListItem):

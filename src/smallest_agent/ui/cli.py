@@ -13,7 +13,14 @@ from typing import TextIO
 
 from pydantic import ValidationError
 
-from smallest_agent.config import load_config, needs_initial_setup
+from smallest_agent.config import (
+    load_config,
+    load_config_for_profile,
+    load_model_profiles,
+    needs_initial_setup,
+    overridden_global_keys,
+    set_active_model_profile,
+)
 from smallest_agent.harness import AgentHarness, TurnStream
 from smallest_agent.types import (
     AgentEvent,
@@ -31,8 +38,13 @@ from smallest_agent.types import (
     TurnStartEvent,
     UserMessage,
 )
+from smallest_agent.ui._config_shared import format_override_notice
 from smallest_agent.ui._demo import create_demo_adapter
-from smallest_agent.ui.config_cli import run_config_wizard
+from smallest_agent.ui.config_cli import (
+    format_models_list,
+    run_add_profile_wizard,
+    run_config_wizard,
+)
 from smallest_agent.ui.errors import (
     error_info_from_exception,
     format_compaction_entry_chat_divider,
@@ -50,6 +62,7 @@ _HELP_TEXT = (
     "  /switch <session_id> Switch to an existing session\n"
     "  /history             Show user/assistant chat history for active session\n"
     "  /status              Show context usage, compactions, todos, memories, and traces\n"
+    "  /model [name|add]    List, switch, or add saved model profiles\n"
     "  /config              Open configuration wizard and hot-reload\n"
     "  /help                Show this help message\n"
     "  /exit, /quit         Exit the CLI"
@@ -61,9 +74,10 @@ def build_harness(
     *,
     demo: bool = False,
     config_path: Path | None = None,
+    profile: str | None = None,
 ) -> AgentHarness:
     """Create an `AgentHarness` from config, optionally using the offline demo adapter."""
-    config = load_config(cwd=cwd, config_path=config_path)
+    config = load_config(cwd=cwd, config_path=config_path, profile=profile)
     if demo:
         return AgentHarness.from_config(config, cwd=cwd, adapter=create_demo_adapter())
     return AgentHarness.from_config(config, cwd=cwd)
@@ -356,6 +370,7 @@ async def run_cli(
     harness: AgentHarness | None = None,
     cwd: Path | None = None,
     config_path: Path | None = None,
+    profile: str | None = None,
     session_id: str | None = None,
     title: str = "",
     demo: bool = False,
@@ -371,11 +386,12 @@ async def run_cli(
     read_line = input_reader if input_reader is not None else _default_input_reader
     use_ansi = bool(output_writer is None and getattr(target_stream, "isatty", lambda: False)())
 
+    active_profile_name: str | None = profile
     try:
         if harness is not None:
             resolved_harness = harness
         else:
-            if not demo:
+            if not demo and profile is None:
                 initial_cfg = load_config(cwd=cwd, config_path=config_path)
                 if needs_initial_setup(initial_cfg):
                     saved = await run_config_wizard(
@@ -389,7 +405,16 @@ async def run_cli(
                     if not saved:
                         write("未完成初始化配置。可随时运行 'asa config' 进行配置。\n")
                         return 1
-            resolved_harness = build_harness(cwd=cwd, demo=demo, config_path=config_path)
+            resolved_harness = build_harness(
+                cwd=cwd,
+                demo=demo,
+                config_path=config_path,
+                profile=profile,
+            )
+            if active_profile_name is None and not demo:
+                store = load_model_profiles(config_path=config_path)
+                if not overridden_global_keys(cwd=cwd, config_path=config_path):
+                    active_profile_name = store.active_profile
         current_session_id = _resolve_initial_session(
             resolved_harness,
             session_id=session_id,
@@ -402,8 +427,14 @@ async def run_cli(
         return 1
 
     mode_tag = " [demo]" if demo else ""
+    model_tag = (
+        ""
+        if demo
+        else f" | model={resolved_harness.config.openai_model}"
+        + (f" ({active_profile_name})" if active_profile_name else "")
+    )
     write(
-        f"smallest-agent CLI{mode_tag} | session={current_session_id} | "
+        f"smallest-agent CLI{mode_tag}{model_tag} | session={current_session_id} | "
         f"type /help for commands\n"
     )
 
@@ -423,7 +454,92 @@ async def run_cli(
             continue
 
         if stripped.startswith("/"):
-            cmd_head = stripped.split(maxsplit=1)[0].lower()
+            parts = stripped.split(maxsplit=1)
+            cmd_head = parts[0].lower()
+            cmd_arg = parts[1].strip() if len(parts) > 1 else ""
+            if cmd_head == "/model":
+                try:
+                    if not cmd_arg:
+                        profile_note = f" (profile={active_profile_name})" if active_profile_name else ""
+                        write(f"Current model: {resolved_harness.config.openai_model}{profile_note}\n")
+                        write(
+                            format_models_list(
+                                config_path=config_path,
+                                current_profile_name=active_profile_name,
+                            )
+                            + "\n"
+                        )
+                        write("Usage: /model <name> | /model add\n")
+                    elif cmd_arg.lower() == "add":
+                        created = await run_add_profile_wizard(
+                            cwd=cwd,
+                            config_path=config_path,
+                            activate=True,
+                            input_reader=read_line,
+                            secret_reader=secret_reader,
+                            output_writer=write,
+                        )
+                        if created is not None:
+                            if demo or harness is not None:
+                                active_profile_name = created.name
+                                write("模型配置已保存（当前使用预设/演示 Adapter）。\n")
+                            else:
+                                new_cfg, selected = load_config_for_profile(
+                                    created.name,
+                                    cwd=cwd,
+                                    config_path=config_path,
+                                )
+                                resolved_harness.reload_config(new_cfg)
+                                active_profile_name = selected.name
+                                write(
+                                    f"已切换并热重载模型：{selected.name} "
+                                    f"(model={selected.model})。\n"
+                                )
+                                overrides = overridden_global_keys(cwd=cwd, config_path=config_path)
+                                if overrides:
+                                    write(
+                                        "提示：当前会话已立即生效；下次启动若不加 `--profile`，"
+                                        f"{format_override_notice(overrides)}\n"
+                                    )
+                    else:
+                        _store, selected = set_active_model_profile(
+                            cmd_arg,
+                            config_path=config_path,
+                        )
+                        if demo or harness is not None:
+                            active_profile_name = selected.name
+                            write(
+                                f"已激活配置 {selected.name} (model={selected.model}；"
+                                "当前使用预设/演示 Adapter)。\n"
+                            )
+                        else:
+                            new_cfg, selected = load_config_for_profile(
+                                selected.name,
+                                cwd=cwd,
+                                config_path=config_path,
+                            )
+                            resolved_harness.reload_config(new_cfg)
+                            active_profile_name = selected.name
+                            write(
+                                f"已切换并热重载模型：{selected.name} "
+                                f"(model={selected.model})。\n"
+                            )
+                            overrides = overridden_global_keys(cwd=cwd, config_path=config_path)
+                            if overrides:
+                                write(
+                                    "提示：当前会话已立即生效；下次启动若不加 `--profile`，"
+                                    f"{format_override_notice(overrides)}\n"
+                                )
+                except Exception as exc:
+                    default_code = (
+                        "CONFIG_ERROR"
+                        if isinstance(exc, (ValidationError, ValueError))
+                        else "INTERNAL_ERROR"
+                    )
+                    write(
+                        f"[error] {format_user_error(error_info_from_exception(exc, default_code=default_code))}\n"
+                    )
+                continue
             if cmd_head == "/config":
                 try:
                     saved = await run_config_wizard(
@@ -440,6 +556,11 @@ async def run_cli(
                         else:
                             new_cfg = load_config(cwd=cwd, config_path=config_path)
                             resolved_harness.reload_config(new_cfg)
+                            store = load_model_profiles(config_path=config_path)
+                            if not overridden_global_keys(cwd=cwd, config_path=config_path):
+                                active_profile_name = store.active_profile
+                            else:
+                                active_profile_name = None
                             write(f"配置已热重载并生效（model={new_cfg.openai_model}）。\n")
                 except Exception as exc:
                     default_code = (
@@ -482,6 +603,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--cwd", type=Path, default=None, help="Workspace directory path.")
     parser.add_argument("--session", default=None, help="Initial session ID to resume or create.")
     parser.add_argument("--title", default="", help="Optional title when creating a session.")
+    parser.add_argument("--profile", default=None, help="Saved model profile name to use.")
     parser.add_argument(
         "--demo",
         action="store_true",
@@ -497,6 +619,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return asyncio.run(
             run_cli(
                 cwd=args.cwd,
+                profile=args.profile,
                 session_id=args.session,
                 title=args.title,
                 demo=args.demo,

@@ -56,8 +56,9 @@ src/smallest_agent/
 ├── turn_stream.py             # TurnStream execution, per-session lock, persistence & overflow recovery
 └── ui/
     ├── asa.py                 # Unified `asa` launcher routing to tui / cli / config
-    ├── config_cli.py          # Interactive CLI setup wizard & masked config summary
+    ├── config_cli.py          # Interactive CLI setup wizard, model list & masked config summary
     ├── config_tui.py          # Textual ConfigModalScreen & standalone ConfigApp
+    ├── models_tui.py          # Textual ModelsModalScreen for switching/adding/editing/deleting profiles
     ├── errors.py              # User-facing error, compaction divider & tool-end formatting helpers
     ├── cli.py                 # Thin async CLI adapter (multi-session commands, `/config`, Ctrl+C cancel)
     ├── tui.py                 # Thin Textual TUI app (native async workers, onboarding/settings, layout)
