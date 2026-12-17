@@ -177,12 +177,43 @@ class AgentHarness:
         **kwargs: Any,
     ) -> AgentHarness:
         """Instantiate `AgentHarness` from `AgentConfig`, defaulting to `OpenAIAdapter(config)`."""
-        resolved_config = config if config is not None else load_config()
         resolved_cwd = Path.cwd() if cwd is None else Path(cwd)
+        resolved_config = config if config is not None else load_config(cwd=resolved_cwd)
         resolved_adapter: ProviderAdapter = (
             adapter if adapter is not None else OpenAIAdapter(resolved_config)
         )
         return cls(resolved_cwd, resolved_adapter, config=resolved_config, **kwargs)
+
+    def reload_config(
+        self,
+        config: AgentConfig,
+        *,
+        adapter: ProviderAdapter | None = None,
+    ) -> None:
+        """Hot-reload runtime config, provider adapter, and config-derived managers."""
+        self.config = config
+        self.adapter = adapter if adapter is not None else OpenAIAdapter(config)
+        if isinstance(self.context_builder, WindowContextBuilder):
+            self.context_builder = WindowContextBuilder(
+                ContextConfig(
+                    context_window_tokens=config.context_window_tokens,
+                    compaction_trigger_ratio=config.compaction_trigger_ratio,
+                    compaction_low_watermark_ratio=config.compaction_low_watermark_ratio,
+                    compaction_protected_turns=config.compaction_protected_turns,
+                    compaction_timeout_s=config.compaction_timeout_s,
+                    max_tool_output_chars=config.max_tool_output_chars,
+                )
+            )
+        if isinstance(self.compaction_runner, AdapterCompactionRunner):
+            self.compaction_runner = AdapterCompactionRunner(
+                self.adapter,
+                timeout_s=config.compaction_timeout_s,
+            )
+        if isinstance(self.memory_manager, LightweightMemoryManager):
+            self.memory_manager = LightweightMemoryManager(
+                top_k=config.memory_recall_top_k,
+                min_score=config.memory_recall_min_score,
+            )
 
     def create_session(self, title: str = "", session_id: str | None = None) -> SessionHeaderEntry:
         """Create a new persisted session."""

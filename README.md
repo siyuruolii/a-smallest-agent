@@ -13,17 +13,20 @@
 
 ```bash
 uv sync
+
+# 可选：全局安装 `asa` 命令，之后可在任意工作目录直接运行 `asa`
+uv tool install -e .
 ```
 
-### 2. 配置环境变量
+### 2. 配置方式与优先级（支持可视化引导）
 
-复制 [.env.example](.env.example) 为 `.env` 并填入有效凭证（`.env` 与 `.smallest-agent/` 已列入 [.gitignore](.gitignore)，严禁将 API Key 写入源码）：
+首次在非 `--demo` 模式下运行 `asa` 或 `asa cli` 时，若未检测到有效 `OPENAI_API_KEY`，会自动进入**初始化配置界面**（支持 OpenAI / DeepSeek / Custom 一键预设与密钥掩码输入），保存后立即生效并直接进入对话；已配置用户也可随时通过 `asa config`、TUI 内 `Ctrl+,`（或 `Settings` 按钮）、CLI `/config` 修改配置并热重载。
 
-```bash
-cp .env.example .env
-```
+全局配置默认持久化在 `~/.smallest-agent/config.env`（可通过 `SMALLEST_AGENT_CONFIG_PATH` 覆盖路径）；也可以继续使用项目级 `.env`（可复制 [.env.example](.env.example) 为 `.env` 并填入凭证，`.env` 与 `.smallest-agent/` 已列入 [.gitignore](.gitignore)）。
 
-支持通过 `.env` 或环境变量配置的字段定义于 [`src/smallest_agent/config.py`](src/smallest_agent/config.py)（`AgentConfig`）：
+配置加载优先级：**环境变量 > 当前工作区 `.env` > `~/.smallest-agent/config.env` > 代码默认值**。
+
+支持通过 `.env` / `config.env` 或环境变量配置的字段定义于 [`src/smallest_agent/config.py`](src/smallest_agent/config.py)（`AgentConfig`）：
 
 | 变量名 | 默认值 | 说明 |
 |---|---|---|
@@ -43,16 +46,26 @@ cp .env.example .env
 | `MEMORY_RECALL_TOP_K` | `5` | 每轮最多召回的记忆条数（`>= 0`） |
 | `MEMORY_RECALL_MIN_SCORE` | `0.25` | 记忆召回的最低关键词重合系数阈值（`(0.0, 1.0]`，宁缺毋滥） |
 
-### 3. 启动 CLI / TUI
+### 3. 启动 `asa`（CLI / TUI / Config）
 
 ```bash
-# 异步命令行 REPL（CLI）
-uv run smallest-agent
-# 或 uv run python -m smallest_agent.ui.cli
+# 默认启动原生异步终端界面（Textual TUI；新用户将自动进入初始化配置）
+uv run asa
+# 若已执行 `uv tool install -e .`，在任意目录直接运行：
+asa
 
-# 原生异步终端界面（Textual TUI）
+# 显式指定子命令
+uv run asa tui          # 启动 Textual TUI
+uv run asa cli          # 启动轻量异步命令行 REPL（支持 /config 在线修改）
+uv run asa config       # 打开可视化配置界面（--cli 强制终端向导，--show 查看脱敏生效配置）
+
+# 离线演示模式（内置脚本化 Demo Adapter，无需 API Key）
+uv run asa --demo
+uv run asa cli --demo
+
+# 兼容别名（等价于 asa cli / asa tui）
+uv run smallest-agent
 uv run smallest-agent-tui
-# 或 uv run python -m smallest_agent.ui.tui
 ```
 
 编程式入口：通过 [`AgentHarness.from_config()`](src/smallest_agent/harness.py) 驱动多会话流式对话（`stream_turn()` / `run_turn()`）。
@@ -104,7 +117,7 @@ harness.py / turn_stream.py
 | **工具层** | [`tools/`](src/smallest_agent/tools/registry.py)（`base.py`, `registry.py`, `calculator.py`, `search.py`, `weather.py`, `todo.py`, `read_docs.py`） | 注册期静态扁平 Schema 守卫、9 个扁平原子异步工具、`read_docs`/`list_docs` 游标分页与预算截断 |
 | **运行时/会话层** | [`runtime/`](src/smallest_agent/runtime/loop.py)（`loop.py`, `tool_pipeline.py`, `tracer.py`）<br>[`session/`](src/smallest_agent/session/context.py)（`store.py`, `context.py`, `tokens.py`, `facts.py`, `reminders.py`, `compaction.py`, `memory.py`） | 无状态 4 步异步生成器、4 阶段工具 Pipeline、3 检查点协作式取消、`traces.jsonl`；append-only `session.jsonl`、Token 估算标定、确定性事实、`<system-reminder>`、增量压缩与记忆召回 |
 | **编排层** | [`harness.py`](src/smallest_agent/harness.py)、[`turn_stream.py`](src/smallest_agent/turn_stream.py) | 唯一有状态编排入口：按 `session_id` 加锁、上下文组装、驱动 `run_loop()`、轮次间 75% 压缩、`CONTEXT_LENGTH_EXCEEDED` 强制恢复与异常收敛 |
-| **界面层** | [`ui/`](src/smallest_agent/ui/tui.py)（`errors.py`, `cli.py`, `tui.py`, `tui_views.py`） | 仅通过 `AgentHarness` 与 `types.py` 交互：可读中文错误/工具输出格式化、薄 async CLI 与原生 async Textual TUI 多会话重建 |
+| **界面层** | [`ui/`](src/smallest_agent/ui/asa.py)（`asa.py`, `errors.py`, `cli.py`, `config_cli.py`, `tui.py`, `tui_views.py`, `config_tui.py`） | 仅通过 `AgentHarness`、`config.py` 与 `types.py` 交互：统一 `asa` 入口、首启初始化与热重载配置界面、可读中文错误格式化、薄 async CLI 与原生 async Textual TUI 多会话重建 |
 
 ### 2. 核心设计要点概览
 

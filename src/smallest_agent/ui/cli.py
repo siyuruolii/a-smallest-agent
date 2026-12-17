@@ -13,7 +13,7 @@ from typing import TextIO
 
 from pydantic import ValidationError
 
-from smallest_agent.config import load_config
+from smallest_agent.config import load_config, needs_initial_setup
 from smallest_agent.harness import AgentHarness, TurnStream
 from smallest_agent.types import (
     AgentEvent,
@@ -32,6 +32,7 @@ from smallest_agent.types import (
     UserMessage,
 )
 from smallest_agent.ui._demo import create_demo_adapter
+from smallest_agent.ui.config_cli import run_config_wizard
 from smallest_agent.ui.errors import (
     error_info_from_exception,
     format_compaction_entry_chat_divider,
@@ -49,14 +50,20 @@ _HELP_TEXT = (
     "  /switch <session_id> Switch to an existing session\n"
     "  /history             Show user/assistant chat history for active session\n"
     "  /status              Show context usage, compactions, todos, memories, and traces\n"
+    "  /config              Open configuration wizard and hot-reload\n"
     "  /help                Show this help message\n"
     "  /exit, /quit         Exit the CLI"
 )
 
 
-def build_harness(cwd: Path | None = None, *, demo: bool = False) -> AgentHarness:
+def build_harness(
+    cwd: Path | None = None,
+    *,
+    demo: bool = False,
+    config_path: Path | None = None,
+) -> AgentHarness:
     """Create an `AgentHarness` from config, optionally using the offline demo adapter."""
-    config = load_config()
+    config = load_config(cwd=cwd, config_path=config_path)
     if demo:
         return AgentHarness.from_config(config, cwd=cwd, adapter=create_demo_adapter())
     return AgentHarness.from_config(config, cwd=cwd)
@@ -348,10 +355,12 @@ async def run_cli(
     *,
     harness: AgentHarness | None = None,
     cwd: Path | None = None,
+    config_path: Path | None = None,
     session_id: str | None = None,
     title: str = "",
     demo: bool = False,
     input_reader: InputReader | None = None,
+    secret_reader: InputReader | None = None,
     output_stream: TextIO | None = None,
     output_writer: OutputWriter | None = None,
     on_stream: Callable[[TurnStream], None] | None = None,
@@ -363,7 +372,24 @@ async def run_cli(
     use_ansi = bool(output_writer is None and getattr(target_stream, "isatty", lambda: False)())
 
     try:
-        resolved_harness = harness if harness is not None else build_harness(cwd=cwd, demo=demo)
+        if harness is not None:
+            resolved_harness = harness
+        else:
+            if not demo:
+                initial_cfg = load_config(cwd=cwd, config_path=config_path)
+                if needs_initial_setup(initial_cfg):
+                    saved = await run_config_wizard(
+                        cwd=cwd,
+                        config_path=config_path,
+                        onboarding=True,
+                        input_reader=read_line,
+                        secret_reader=secret_reader,
+                        output_writer=write,
+                    )
+                    if not saved:
+                        write("未完成初始化配置。可随时运行 'asa config' 进行配置。\n")
+                        return 1
+            resolved_harness = build_harness(cwd=cwd, demo=demo, config_path=config_path)
         current_session_id = _resolve_initial_session(
             resolved_harness,
             session_id=session_id,
@@ -397,6 +423,34 @@ async def run_cli(
             continue
 
         if stripped.startswith("/"):
+            cmd_head = stripped.split(maxsplit=1)[0].lower()
+            if cmd_head == "/config":
+                try:
+                    saved = await run_config_wizard(
+                        cwd=cwd,
+                        config_path=config_path,
+                        onboarding=False,
+                        input_reader=read_line,
+                        secret_reader=secret_reader,
+                        output_writer=write,
+                    )
+                    if saved:
+                        if demo or harness is not None:
+                            write("配置已保存到全局文件（当前使用预设/演示 Adapter）。\n")
+                        else:
+                            new_cfg = load_config(cwd=cwd, config_path=config_path)
+                            resolved_harness.reload_config(new_cfg)
+                            write(f"配置已热重载并生效（model={new_cfg.openai_model}）。\n")
+                except Exception as exc:
+                    default_code = (
+                        "CONFIG_ERROR"
+                        if isinstance(exc, (ValidationError, ValueError))
+                        else "INTERNAL_ERROR"
+                    )
+                    write(
+                        f"[error] {format_user_error(error_info_from_exception(exc, default_code=default_code))}\n"
+                    )
+                continue
             try:
                 current_session_id, should_exit = _handle_command(
                     stripped,

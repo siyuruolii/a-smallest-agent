@@ -15,7 +15,7 @@ from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
 from textual.widgets import Button, Footer, Header, Input, ListView, RichLog, Static
 
-from smallest_agent.config import load_config
+from smallest_agent.config import load_config, needs_initial_setup
 from smallest_agent.harness import AgentHarness, TurnStream
 from smallest_agent.types import (
     AssistantEndEvent,
@@ -30,6 +30,7 @@ from smallest_agent.types import (
     TurnStartEvent,
 )
 from smallest_agent.ui._demo import create_demo_adapter
+from smallest_agent.ui.config_tui import ConfigModalScreen
 from smallest_agent.ui.errors import (
     error_info_from_exception,
     format_compaction_chat_divider,
@@ -53,6 +54,7 @@ class SmallestAgentApp(App[None]):
     TITLE = "smallest-agent"
     BINDINGS = [
         Binding("ctrl+n", "new_session", "New Session", priority=True),
+        Binding("ctrl+comma", "open_settings", "Settings", priority=True),
         Binding("ctrl+x", "interrupt", "Stop Turn", priority=True),
         Binding("ctrl+q", "quit", "Quit", priority=True),
     ]
@@ -82,7 +84,7 @@ class SmallestAgentApp(App[None]):
         text-style: bold;
         padding: 0 0 1 0;
     }
-    #new-session-btn {
+    #new-session-btn, #settings-btn {
         width: 100%;
         margin-bottom: 1;
     }
@@ -132,12 +134,20 @@ class SmallestAgentApp(App[None]):
         *,
         session_id: str | None = None,
         demo: bool = False,
+        config_path: Path | None = None,
     ) -> None:
         super().__init__()
+        self._cwd = cwd
+        self._config_path = config_path
+        self._demo = demo
+        self._injected_harness = harness is not None
+        self._needs_onboarding = False
+        self._setup_cancelled = False
         if harness is not None:
             self.harness = harness
         else:
-            config = load_config()
+            config = load_config(cwd=cwd, config_path=config_path)
+            self._needs_onboarding = (not demo) and needs_initial_setup(config)
             if demo:
                 self.harness = AgentHarness.from_config(
                     config,
@@ -157,6 +167,7 @@ class SmallestAgentApp(App[None]):
             with Vertical(id="sessions-pane"):
                 yield Static("Sessions", classes="pane-title")
                 yield Button("+ New Session", id="new-session-btn", variant="primary")
+                yield Button("Settings", id="settings-btn")
                 yield ListView(id="session-list")
             with Vertical(id="chat-pane"):
                 yield Static("Chat", classes="pane-title")
@@ -178,26 +189,104 @@ class SmallestAgentApp(App[None]):
                 yield RichLog(id="inspector-log", wrap=True, highlight=False, markup=False)
         yield Footer()
 
+    async def _initialize_initial_session(self) -> None:
+        sessions = self.harness.list_sessions()
+        existing_ids = {item.session_id for item in sessions}
+        if self._initial_session_id is not None:
+            if self._initial_session_id not in existing_ids:
+                self.harness.create_session(title="", session_id=self._initial_session_id)
+            self.current_session_id = self._initial_session_id
+        elif sessions:
+            self.current_session_id = sessions[0].session_id
+        else:
+            header = self.harness.create_session(title="Session 1")
+            self.current_session_id = header.session_id
+
+        await self._refresh_session_list()
+        self._load_session_view(self.current_session_id)
+        self._refresh_subtitle()
+
     async def on_mount(self) -> None:
         try:
-            sessions = self.harness.list_sessions()
-            existing_ids = {item.session_id for item in sessions}
-            if self._initial_session_id is not None:
-                if self._initial_session_id not in existing_ids:
-                    self.harness.create_session(title="", session_id=self._initial_session_id)
-                self.current_session_id = self._initial_session_id
-            elif sessions:
-                self.current_session_id = sessions[0].session_id
+            self._refresh_subtitle()
+            if self._needs_onboarding:
+                self.push_screen(
+                    ConfigModalScreen(
+                        cwd=self._cwd,
+                        config_path=self._config_path,
+                        onboarding=True,
+                    ),
+                    callback=self._on_onboarding_closed,
+                )
             else:
-                header = self.harness.create_session(title="Session 1")
-                self.current_session_id = header.session_id
-
-            await self._refresh_session_list()
-            self._load_session_view(self.current_session_id)
-            self.query_one("#chat-input", Input).focus()
+                await self._initialize_initial_session()
+                self.query_one("#chat-input", Input).focus()
         except Exception as exc:
             self._startup_error = exc
             self.exit(return_code=1)
+
+    def _has_modal_open(self) -> bool:
+        return isinstance(self.screen, ConfigModalScreen) or len(self.screen_stack) > 1
+
+    def _refresh_subtitle(self) -> None:
+        self.sub_title = (
+            "[demo] offline mode"
+            if self._demo
+            else f"Model: {self.harness.config.openai_model}"
+        )
+
+    async def _on_onboarding_closed(self, saved: bool | None) -> None:
+        if saved:
+            try:
+                new_cfg = load_config(cwd=self._cwd, config_path=self._config_path)
+                self.harness.reload_config(new_cfg)
+                self._needs_onboarding = False
+                await self._initialize_initial_session()
+                self._safe_update_status_bar(self.current_session_id, "Ready (配置已保存)")
+                self.query_one("#chat-input", Input).focus()
+            except Exception as exc:
+                self._startup_error = exc
+                self.exit(return_code=1)
+            return
+        self._setup_cancelled = True
+        self.exit(return_code=1)
+
+    def _on_settings_closed(self, saved: bool | None) -> None:
+        if saved:
+            if self._demo or self._injected_harness:
+                self._safe_update_status_bar(
+                    self.current_session_id,
+                    "配置已保存到全局文件（当前为演示/测试模式）",
+                )
+            else:
+                new_cfg = load_config(cwd=self._cwd, config_path=self._config_path)
+                self.harness.reload_config(new_cfg)
+                self._refresh_subtitle()
+                state = self._update_inspector_summary(self.current_session_id)
+                self._render_status_bar(
+                    self.current_session_id,
+                    "Ready (配置已更新)",
+                    state=state,
+                )
+        self.query_one("#chat-input", Input).focus()
+
+    def action_open_settings(self) -> None:
+        if self._has_modal_open():
+            return
+        if self._active_streams:
+            self._safe_update_status_bar(
+                self.current_session_id,
+                "回复进行中，请等待完成或按 Ctrl+X 停止后再修改配置",
+            )
+            return
+        self.push_screen(
+            ConfigModalScreen(
+                cwd=self._cwd,
+                config_path=self._config_path,
+                onboarding=False,
+            ),
+            callback=self._on_settings_closed,
+        )
 
     async def _refresh_session_list(self) -> None:
         list_view = self.query_one("#session-list", ListView)
@@ -298,6 +387,8 @@ class SmallestAgentApp(App[None]):
         self.query_one("#chat-input", Input).focus()
 
     async def action_new_session(self) -> None:
+        if self._has_modal_open():
+            return
         await self.create_session()
 
     def _safe_update_status_bar(self, session_id: str, status_text: str) -> None:
@@ -310,6 +401,8 @@ class SmallestAgentApp(App[None]):
             )
 
     def action_interrupt(self) -> None:
+        if self._has_modal_open():
+            return
         stream = self._active_streams.get(self.current_session_id)
         if stream is not None:
             stream.cancel("用户中断")
@@ -320,6 +413,10 @@ class SmallestAgentApp(App[None]):
     @on(Button.Pressed, "#new-session-btn")
     async def _on_new_session_pressed(self) -> None:
         await self.create_session()
+
+    @on(Button.Pressed, "#settings-btn")
+    def _on_settings_pressed(self) -> None:
+        self.action_open_settings()
 
     @on(Button.Pressed, "#stop-btn")
     def _on_stop_pressed(self) -> None:
@@ -494,6 +591,9 @@ def main(argv: Sequence[str] | None = None) -> None:
         sys.stderr.write(f"[error] {format_user_error(err)}\n")
         raise SystemExit(1) from exc
 
+    if app._setup_cancelled:
+        sys.stderr.write("已取消初始化配置。可随时运行 'asa config' 进行配置。\n")
+        raise SystemExit(1)
     if app._startup_error is not None:
         default_code = (
             "CONFIG_ERROR"
