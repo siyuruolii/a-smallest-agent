@@ -283,7 +283,8 @@ TurnEndEvent(result: TurnResult, error: ErrorInfo | None)         # 唯一保证
 1. `SessionHeaderEntry(type="session_header", session_id, title, system_prompt, context_window_tokens, created_at)` — 会话元信息与冻结的 `system_prompt` 快照。
 2. `MessageEntry(type="message", message: UserMessage | AssistantMessage | ToolMessage)` — 完整的单条消息事实（`UserMessage` 含持久化的 `reminders`，`AssistantMessage` 不含 `thought`）。
 3. `CompactionEntry(type="compaction", mode, trigger, summary, deterministic_facts, first_kept_entry_id, compacted_count, compacted_turns, revision, tokens_before, tokens_after, fallback_reason)` — 上下文压缩事实：不删除旧 `SessionEntry`，仅记录摘要、确定性锚点与下次重建窗口的保留起点。
-4. `MemoryEntry(type="memory", content: str, source: str)` — 轻量记忆事实（保留来源与时间戳）。
+
+（人类可编辑的会话记忆 `MemoryItem` 独立存放在同级 `<cwd>/.smallest-agent/sessions/<sid>/memory.md`，不写入 `session.jsonl`。）
 
 ### 6.3 `TurnStream` 持久化时机与并发保护
 
@@ -291,7 +292,7 @@ TurnEndEvent(result: TurnResult, error: ErrorInfo | None)         # 唯一保证
 - **固化节奏**：
   - `TurnStartEvent`：立即将含 `reminders` 的 `MessageEntry(UserMessage)` 追加写入 `session.jsonl`（若为新会话先写入 `SessionHeaderEntry`）。
   - `StepEndEvent`（仅 `outcome != "error"`）：将本步已闭合的 `[AssistantMessage, *ToolMessages]` 作为 `MessageEntry` 批量追加写入 `session.jsonl`，保证磁盘上任何时刻的 `tool_call` 与 `tool_result` 都是完整配对的。
-  - `TurnEndEvent`（完成时）：写入新提取的 `MemoryEntry`；若到达 `75%` 阈值则执行轮次间压缩并落盘 `CompactionEntry`、发出 `ContextCompactedEvent`。
+  - `TurnEndEvent`（完成时）：将新提取的用户偏好/事实原子追加写入 `memory.md`（`MemoryItem`）；若到达 `75%` 阈值则执行轮次间压缩并落盘 `CompactionEntry`、发出 `ContextCompactedEvent`。
   - 全程语义生命周期事件同步写入 `traces.jsonl`。
 
 ### 6.4 一份 `session.jsonl` 的双消费视角
@@ -300,10 +301,10 @@ TurnEndEvent(result: TurnResult, error: ErrorInfo | None)         # 唯一保证
    - 顺序读取 `session.jsonl` 的全部 `SessionEntry`（跳过损坏行）；
    - 取 `SessionHeaderEntry.system_prompt` 作为不可变顶层系统提示词（旧版空快照回退至当前 `base_system_prompt`）；
    - 若存在 `CompactionEntry`，取最后一条并从 `first_kept_entry_id` 起收集保留消息，将 `CompactionEntry.render_block()` 注入锚定 `UserMessage` 顶部；保留区内所有 `MessageEntry` 维持 append-only 字节不变；
-   - 通过 `session/reminders.py` 为当轮最新 `UserMessage` 生成 `reminders`（召回的 `MemoryEntry`、Todo 变化/快照、异常边界、滑动窗口降级提醒），组装为只读 `AgentContext` 传入 `loop.py`。
+   - 通过 `session/reminders.py` 为当轮最新 `UserMessage` 生成 `reminders`（达到阈值从 `memory.md` 召回的 `MemoryItem`、Todo 变化/快照、异常边界、滑动窗口降级提醒），组装为只读 `AgentContext` 传入 `loop.py`。
 2. **UI 历史展示（`ui/cli.py`、`ui/tui.py`、`ui/tui_views.py`）**：
    - 聊天主区通过 `get_chat_history()` 仅渲染纯净 `UserMessage.content`、`AssistantMessage.content` 与可选 `CompactionEntry` 压缩分割线；
-   - `ToolMessage`、`UserMessage.reminders`、`MemoryEntry`、`todos.json` 与 `traces.jsonl` 不污染主聊天流，由 `ui/tui_views.py` 重建到右侧 Inspector 面板按需查看。
+   - `ToolMessage`、`UserMessage.reminders`、`memory.md`（`MemoryItem`）、`todos.json` 与 `traces.jsonl` 不污染主聊天流，由 `ui/tui_views.py` 重建到右侧 Inspector 面板按需查看。
 
 ---
 
@@ -312,7 +313,7 @@ TurnEndEvent(result: TurnResult, error: ErrorInfo | None)         # 唯一保证
 ### 核心取舍
 
 1. **纯协作式取消检查点（`CancelToken`）替代强杀生成器的补救逻辑**：利用 `loop.py` 内部 3 个安全检查点保证所有中断均正常发出对称 `EndEvent` 闭环，`TurnStream` 逻辑单一清晰。
-2. **Append-only `session.jsonl`（`SessionEntry`）替代全量覆写 `session.json`**：天然支持消息、压缩标记与记忆事实共存，重启可无损回溯，UI 与上下文重建共享同一份事实源且互不干扰。
+2. **Append-only `session.jsonl`（`SessionEntry`）替代全量覆写 `session.json`**：天然支持消息与压缩标记共存，重启可无损回溯，UI 与上下文重建共享同一份事实源且互不干扰；可编辑记忆 `memory.md` 与 `todos.json` 各自独立原子落盘。
 3. **Prefix-Cache-First 策略替代动态 `system_prompt` 槽位与事后裁剪**：冻结顶层 `system_prompt` 并将记忆/状态提醒附着到当轮 `UserMessage.reminders`，既最大化 KV Cache 命中率，又保持抗压缩语义与 UI 双视图隔离。
 4. **单步多工具默认顺序执行（接口保留 `async`）**：换取确定性事件顺序与 `todos.json` 写安全；未来若对纯只读工具引入并发，无需修改工具协议或上层契约。
 

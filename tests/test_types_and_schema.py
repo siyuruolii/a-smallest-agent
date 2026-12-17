@@ -26,7 +26,7 @@ from smallest_agent.types import (
     ContextCompactedEvent,
     ContextSnapshot,
     DeterministicFacts,
-    MemoryEntry,
+    MemoryItem,
     MessageEntry,
     ProtocolValidationError,
     SessionEntry,
@@ -206,12 +206,16 @@ def test_session_entry_union_roundtrip() -> None:
         ),
         MessageEntry(message=UserMessage(content="hello", reminders=["[Memory] [user_input | t] fact"])),
         CompactionEntry(summary="sum", first_kept_entry_id="e2", compacted_count=3),
-        MemoryEntry(content="User prefers metric units", source="session:s1"),
     ]
     for entry in entries:
         raw = entry.model_dump_json()
         restored = adapter.validate_json(raw)
         assert restored == entry
+
+    mem_item = MemoryItem(content="User prefers metric units", source="user")
+    restored_mem = MemoryItem.model_validate_json(mem_item.model_dump_json())
+    assert restored_mem == mem_item
+    assert restored_mem.timestamp is None
 
     # Legacy session_header JSON without system_prompt/context_window_tokens deserializes cleanly.
     legacy_header = adapter.validate_json(

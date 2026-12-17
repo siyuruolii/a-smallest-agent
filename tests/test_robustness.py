@@ -25,7 +25,7 @@ from smallest_agent.types import (
     AssistantEvent,
     AssistantMessage,
     LLMRequest,
-    MemoryEntry,
+    MemoryItem,
     MessageEntry,
     ProtocolValidationError,
     StepEndEvent,
@@ -236,7 +236,7 @@ async def test_harness_degrades_non_critical_memory_and_compaction_failures(tmp_
     class _BrokenMemoryManager:
         def recall(
             self, session_id: str, user_input: str, *, store: SessionStore
-        ) -> list[MemoryEntry]:
+        ) -> list[MemoryItem]:
             raise RuntimeError("memory recall failed")
 
         def record_turn(
@@ -246,7 +246,7 @@ async def test_harness_degrades_non_critical_memory_and_compaction_failures(tmp_
             *,
             user_input: str,
             store: SessionStore,
-        ) -> list[MemoryEntry]:
+        ) -> list[MemoryItem]:
             raise RuntimeError("memory record failed")
 
     class _BrokenPostTurnCompactionBuilder(WindowContextBuilder):

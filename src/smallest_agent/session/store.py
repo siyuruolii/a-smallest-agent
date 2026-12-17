@@ -3,15 +3,22 @@
 from __future__ import annotations
 
 import json
+import os
+import tempfile
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
 from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 
+from smallest_agent.session.memory import (
+    MEMORY_HEADER,
+    format_memory_markdown_line,
+    parse_memory_markdown,
+)
 from smallest_agent.types import (
     CompactionEntry,
-    MemoryEntry,
+    MemoryItem,
     Message,
     MessageEntry,
     SessionEntry,
@@ -45,7 +52,7 @@ class PersistedSessionState(BaseModel, frozen=True):
     entries: list[SessionEntry] = Field(default_factory=list)
     messages: list[MessageEntry] = Field(default_factory=list)
     compactions: list[CompactionEntry] = Field(default_factory=list)
-    memories: list[MemoryEntry] = Field(default_factory=list)
+    memories: list[MemoryItem] = Field(default_factory=list)
     todos: list[dict[str, Any]] = Field(default_factory=list)
 
     @property
@@ -69,6 +76,65 @@ class SessionStore:
         if not target.is_relative_to(self.sessions_root) or session_dir.parent != self.sessions_root:
             raise ValueError(f"Session path for '{session_id}' escapes session storage root.")
         return target
+
+    def memory_path(self, session_id: str) -> Path:
+        """Return the resolved `memory.md` path for `session_id`."""
+        valid_id = _validate_session_id(session_id)
+        session_dir = (self.sessions_root / valid_id).resolve()
+        target = (session_dir / "memory.md").resolve()
+        if not target.is_relative_to(self.sessions_root) or session_dir.parent != self.sessions_root:
+            raise ValueError(f"Memory path for '{session_id}' escapes session storage root.")
+        return target
+
+    def load_memories(self, session_id: str) -> list[MemoryItem]:
+        """Read and parse `<cwd>/.smallest-agent/sessions/<sid>/memory.md`."""
+        path = self.memory_path(session_id)
+        if not path.exists():
+            return []
+        try:
+            raw = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            return []
+        return parse_memory_markdown(raw)
+
+    def append_memories(self, session_id: str, items: Sequence[MemoryItem]) -> None:
+        """Atomically append `MemoryItem` bullets to `memory.md` without overwriting user edits."""
+        if not items:
+            return
+        path = self.memory_path(session_id)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        existing = ""
+        if path.exists():
+            existing = path.read_text(encoding="utf-8")
+        new_block = "".join(format_memory_markdown_line(item) + "\n" for item in items)
+        if not existing.strip():
+            payload = f"{MEMORY_HEADER}\n\n{new_block}"
+        else:
+            separator = "" if existing.endswith("\n") else "\n"
+            payload = f"{existing}{separator}{new_block}"
+
+        tmp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=path.parent,
+                prefix=".memory-",
+                suffix=".tmp",
+                delete=False,
+            ) as tmp_file:
+                tmp_path = Path(tmp_file.name)
+                tmp_file.write(payload)
+                tmp_file.flush()
+                os.fsync(tmp_file.fileno())
+            os.replace(tmp_path, path)
+        except Exception:
+            if tmp_path is not None and tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
+            raise
 
     def session_exists(self, session_id: str) -> bool:
         """Return True if `session.jsonl` already exists and is non-empty."""
@@ -146,7 +212,6 @@ class SessionStore:
         header: SessionHeaderEntry | None = None
         messages: list[MessageEntry] = []
         compactions: list[CompactionEntry] = []
-        memories: list[MemoryEntry] = []
         for entry in entries:
             if isinstance(entry, SessionHeaderEntry) and header is None:
                 header = entry
@@ -154,8 +219,7 @@ class SessionStore:
                 messages.append(entry)
             elif isinstance(entry, CompactionEntry):
                 compactions.append(entry)
-            elif isinstance(entry, MemoryEntry):
-                memories.append(entry)
+        memories = self.load_memories(valid_id)
         todos = self.load_todos_snapshot(valid_id)
         return PersistedSessionState(
             session_id=valid_id,

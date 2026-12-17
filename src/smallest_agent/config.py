@@ -29,6 +29,8 @@ class AgentConfig(BaseSettings):
     compaction_low_watermark_ratio: float = Field(default=0.50, gt=0.0, lt=1.0)
     compaction_protected_turns: int = Field(default=2, ge=1)
     compaction_timeout_s: float = Field(default=45.0, gt=0)
+    memory_recall_top_k: int = Field(default=5, ge=0)
+    memory_recall_min_score: float = Field(default=0.25, gt=0.0, le=1.0)
 
     @model_validator(mode="after")
     def _validate_compaction_watermarks(self) -> AgentConfig:

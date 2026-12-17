@@ -26,7 +26,7 @@ from smallest_agent.types import (
     AgentEvent,
     CompactionEntry,
     ContextSnapshot,
-    MemoryEntry,
+    MemoryItem,
     MessageEntry,
     SessionEntry,
     SessionHeaderEntry,
@@ -61,7 +61,7 @@ class ContextBuilder(Protocol):
         *,
         base_system_prompt: str,
         store: SessionStore,
-        recalled_memories: Sequence[MemoryEntry] = (),
+        recalled_memories: Sequence[MemoryItem] = (),
     ) -> ContextSnapshot: ...
 
 
@@ -74,7 +74,7 @@ class MemoryManager(Protocol):
         user_input: str,
         *,
         store: SessionStore,
-    ) -> list[MemoryEntry]: ...
+    ) -> list[MemoryItem]: ...
 
     def record_turn(
         self,
@@ -83,7 +83,7 @@ class MemoryManager(Protocol):
         *,
         user_input: str,
         store: SessionStore,
-    ) -> list[MemoryEntry]: ...
+    ) -> list[MemoryItem]: ...
 
 
 class AgentHarness:
@@ -140,7 +140,12 @@ class AgentHarness:
             )
         )
         self.memory_manager: MemoryManager | None = (
-            memory_manager if memory_manager is not None else LightweightMemoryManager()
+            memory_manager
+            if memory_manager is not None
+            else LightweightMemoryManager(
+                top_k=self.config.memory_recall_top_k,
+                min_score=self.config.memory_recall_min_score,
+            )
         )
         self.default_permission_policy = default_permission_policy
         self.default_approval_gate = default_approval_gate
@@ -205,13 +210,13 @@ class AgentHarness:
         """Return all persisted `SessionEntry` records for `session_id`."""
         return self.store.load_entries(session_id)
 
-    def get_memories(self, session_id: str) -> list[MemoryEntry]:
-        """Return all persisted `MemoryEntry` records for `session_id`."""
-        return [
-            entry
-            for entry in self.store.load_entries(session_id)
-            if isinstance(entry, MemoryEntry)
-        ]
+    def get_memories(self, session_id: str) -> list[MemoryItem]:
+        """Return all persisted `MemoryItem` records from `memory.md` for `session_id`."""
+        return self.store.load_memories(session_id)
+
+    def get_memory_path(self, session_id: str) -> Path:
+        """Return the resolved `memory.md` file path for `session_id`."""
+        return self.store.memory_path(session_id)
 
     def read_traces(self, session_id: str) -> list[TraceRecord]:
         """Read persisted runtime trace records for `session_id`."""

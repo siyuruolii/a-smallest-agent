@@ -10,7 +10,7 @@
 
 1. **Frozen Session System Prompt**：每个 Session 在创建时将基础 `system_prompt` 快照固化写入 `SessionHeaderEntry.system_prompt`。在后续对话、重启恢复或全局配置变更后，该 Session 始终使用其冻结快照（旧版空快照回退至当前 `base_system_prompt`），**严禁每轮动态改写顶部 `system_prompt`**（不将动态召回的 `Memory` 或变化中的 `Summary` 塞入顶层 `system_prompt`）。
 2. **Strict Append-Only History**：在压缩发生前，已进入上下文窗口的 `MessageEntry` 严格保持 **append-only 字节不变**。大内容由**工具自身输出层截断（附带游标续读）+ 线协议一次性 `max_tool_output_chars` 上限兜底**处理，不再按轮次距离事后改写旧 `ToolMessage` 正文，确保历史消息入窗后永不中途改写，最大化命中 KV 前缀缓存。
-3. **`<system-reminder>` Append-Only 合并**：所有动态状态变化（本轮召回的 `MemoryEntry`、Todo 变更或压缩/重启后的未完成 Todo 快照、上一轮 `interrupted` / `max_steps` / `error` 异常边界提醒、本轮触发的滑动窗口降级通知）统一封装为 `<system-reminder>`，作为 append-only 内容合并到**最近一轮的 `UserMessage`**，并通过结构化字段 `UserMessage.reminders` 随该 `MessageEntry` 持久化到 `session.jsonl`。线协议确定性重放保证缓存命中，而 UI 聊天主区仅渲染纯净 `UserMessage.content`。
+3. **`<system-reminder>` Append-Only 合并**：所有动态状态变化（本轮阈值召回的 `MemoryItem`、Todo 变更或压缩/重启后的未完成 Todo 快照、上一轮 `interrupted` / `max_steps` / `error` 异常边界提醒、本轮触发的滑动窗口降级通知）统一封装为 `<system-reminder>`，作为 append-only 内容合并到**最近一轮的 `UserMessage`**，并通过结构化字段 `UserMessage.reminders` 随该 `MessageEntry` 持久化到 `session.jsonl`。线协议确定性重放保证缓存命中，而 UI 聊天主区仅渲染纯净 `UserMessage.content`。
 4. **思考块（`thought`）隔离**：`AssistantMessage` 显式不包含 `thought` 字段。思考过程跨 Turn 既不进入上下文窗口，也不写入 `session.jsonl`，仅落盘于 `traces.jsonl`（`AssistantEndEvent.thought`）供 TUI Inspector 面板实时展示与历史回放。
 
 ---
@@ -137,6 +137,8 @@ class ContextSnapshot(BaseModel, frozen=True):
 | `compaction_low_watermark_ratio` | `0.50` | `(0.0, 1.0)`，且 `< trigger` | 常规压缩失败时降级滑动窗口移除旧轮次的目标低水位比例 |
 | `compaction_protected_turns` | `2` | `>= 1` | 常规压缩时强制保留的最近完整原子轮次数 |
 | `compaction_timeout_s` | `45.0` | `> 0` | 单次结构化压缩 LLM 调用超时（秒） |
+| `memory_recall_top_k` | `5` | `>= 0` | 每轮从 `memory.md` 最多召回的记忆条数 |
+| `memory_recall_min_score` | `0.25` | `(0.0, 1.0]` | 记忆召回的最低关键词重合系数阈值（宁缺毋滥） |
 
 ---
 
@@ -359,7 +361,7 @@ TurnStream 拦截（且 _persist_closed_step 因 outcome="error" 未写半截步
 
 | 来源 | 触发时机 | 是否写入 `UserMessage.reminders` | 原因 |
 |---|---|---|---|
-| **召回的 Memory** | `LightweightMemoryManager.recall()` 返回非空列表 | **是**（按条附带 `- [Memory] [<source> \| <timestamp>] <content>`） | 替代早期修改顶层 `system_prompt` 的做法，保住前缀缓存且同样抗压缩 |
+| **召回的 Memory** | `LightweightMemoryManager.recall()` 从 `memory.md` 召回达到 `min_score` 阈值的非空列表 | **是**（按条附带 `- [Memory] [<source> \| <timestamp>] <content>` 或 `- [Memory] [<source>] <content>`） | 宁缺毋滥，无相关命中时不注入噪音；替代修改顶层 `system_prompt` 的做法，保住前缀缓存且同样抗压缩 |
 | **Todo 状态快照/变化** | 上一轮修改了 `todos.json`，或本轮紧接压缩/重启恢复且存在未完成 Todo | **是** | 避免模型遗忘当前会话待办，且不每轮无变化重复刷屏 |
 | **边界异常承接** | 上一轮结束状态为 `interrupted` / `max_steps` / `error` / 未闭合 `user` | **是** | 提示模型上一轮执行未完整收口，需要结合现状决定继续或确认 |
 | **滑动窗口降级通知** | 上一轮轮次间压缩回退到了 `sliding_window` 模式 | **是** | 提示模型早期原对话已被滑出，优先依赖 `<deterministic_facts>` 与游标工具回查 |
@@ -378,9 +380,10 @@ TurnStream 拦截（且 _persist_closed_step 因 outcome="error" 未写半截步
 ### 7.1 `SessionStore` 会话状态摘要视图
 
 [`SessionStore`](../src/smallest_agent/session/store.py)（不反向导入 `tools/`）提供只读聚合查询 `load_session_state(session_id) -> SessionStateSummary`：
-1. 读取 `<cwd>/.smallest-agent/sessions/<sid>/session.jsonl`（跳过损坏 JSONL 行）：`SessionHeaderEntry`（含冻结 `system_prompt`）、全部 `MessageEntry`、最新 `CompactionEntry`、全部 `MemoryEntry`；
-2. 读取 `<cwd>/.smallest-agent/sessions/<sid>/todos.json`：通过标准 `json` 只读解析当前会话隔离的待办列表（不存在或损坏时返回空列表）；
-3. 汇总当前活跃窗口 Token 水位与压缩次数，供 TUI / CLI 即时展示。
+1. 读取 `<cwd>/.smallest-agent/sessions/<sid>/session.jsonl`（跳过损坏 JSONL 行）：`SessionHeaderEntry`（含冻结 `system_prompt`）、全部 `MessageEntry`、最新 `CompactionEntry`；
+2. 读取 `<cwd>/.smallest-agent/sessions/<sid>/memory.md`：解析人类可编辑的 Markdown 记忆列表为 `MemoryItem`；
+3. 读取 `<cwd>/.smallest-agent/sessions/<sid>/todos.json`：通过标准 `json` 只读解析当前会话隔离的待办列表（不存在或损坏时返回空列表）；
+4. 汇总当前活跃窗口 Token 水位与压缩次数，供 TUI / CLI 即时展示。
 
 ### 7.2 TUI（`ui/tui.py` + `ui/tui_views.py`）新建/切换 Session 与状态重建
 
@@ -398,7 +401,7 @@ TurnStream 拦截（且 _persist_closed_step 因 outcome="error" 未写半截步
      - 顶部汇总：`Ctx: <pct>% | Compactions: <n> | Todos: <open> open | Memories: <m> | Traces: <t>`；
      - 当前生效的结构化 `Summary` 与 `DeterministicFacts`（含文件路径、游标与 Todo 演进）；
      - 当前 Session 独立的 `todos.json` 列表（`[open]` / `[done]`）；
-     - 持久化 `MemoryEntry` 与来自 `traces.jsonl` 的历史 `[thought]` / `[tool:start]` / `[tool:end]` / `[context_compacted]` / `[error]` 事件；
+     - 来自 `memory.md` 的 `MemoryItem` 与来自 `traces.jsonl` 的历史 `[thought]` / `[tool:start]` / `[tool:end]` / `[context_compacted]` / `[error]` 事件；
    - 运行期间监听 `ContextCompactedEvent` 与 `TurnEndEvent(error=...)`，实时更新所有面板。
 
 ---
@@ -420,7 +423,7 @@ TurnStream 拦截（且 _persist_closed_step 因 outcome="error" 未写半截步
 1. **大内容工具截断与游标续读**：验证 `read_docs` 超长多行与超长单行在 `max_chars` 预算处精准截断、输出明确 `[TRUNCATED ... cursor=...]` 提示，LLM 携 `cursor` 连续翻页无遗漏无重复且不被传输层二次盲截；验证 `list_docs` 分页游标与 `ToolResult.to_llm_content()` 兜底提示（`tests/test_read_docs_cursor.py`）。
 2. **Frozen System Prompt 一致性**：创建 Session 后修改默认配置 `system_prompt` 并重启重建，验证旧 Session 仍严格使用首次冻结在 `SessionHeaderEntry.system_prompt` 中的快照。
 3. **前缀缓存不变性（正常轮次 + 轮次间压缩）**：使用记录 `LLMRequest` 序列的 Spy/FakeAdapter 验证连续多轮工具调用中历史字节序列严格为前一轮前缀；轮次间触发压缩时，压缩请求前缀与刚结束的那轮末步请求前缀字节完全一致。
-4. **`<system-reminder>` 合并与 UI 隔离**：验证召回记忆、Todo 变更、异常/降级提醒合并进当轮 `UserMessage.reminders` 并持久化到 `session.jsonl`，且 `get_chat_history()` / TUI 聊天主区仅显示纯净 `UserMessage.content`。
+4. **`<system-reminder>` 合并与 UI 隔离**：验证阈值召回记忆、Todo 变更、异常/降级提醒合并进当轮 `UserMessage.reminders` 并持久化到 `session.jsonl`，`memory.md` 支持用户手工编辑且后续追加不覆盖，且 `get_chat_history()` / TUI 聊天主区仅显示纯净 `UserMessage.content`。
 5. **轮次间 75% 触发与保护最近 2 个完整轮次**：验证未达 75% 不触发；达到 75% 后在完整 Turn 结束瞬间触发，分别覆盖 `k > 2`、`k == 2`、`k == 1`（`first_kept_entry_id == ""` 锚定下一轮新 `UserMessage`）场景，且不拆散 `tool_call` ↔ `ToolMessage` 配对。
 6. **首次结构化压缩 & 二次增量更新（`A → B` 冲突消解）**：验证 `revision=1` 生成 4 节结构化模板；产生冲突变更（方案 `A → B`）并再次触发压缩时，`revision=2` 的请求前缀包含 `C_1` 基线并保留 `A → B` 演变过程。
 7. **确定性尾部提取**：验证多次 `read_docs`、`todo_*`、`calculator`/`weather`/`search` 后压缩，`<deterministic_facts>` 无损保留精确路径、范围与 Todo 状态演进。

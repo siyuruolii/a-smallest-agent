@@ -31,7 +31,7 @@ from smallest_agent.types import (
     DeterministicFacts,
     ErrorInfo,
     LLMRequest,
-    MemoryEntry,
+    MemoryItem,
     MessageEntry,
     TextDelta,
     ThinkingDelta,
@@ -397,22 +397,22 @@ async def test_tui_multi_session_tool_inspector_and_history_filter(tmp_path: Pat
         config=load_config(),
     )
     win1 = harness.create_session(title="Window 1", session_id="win1")
-    harness.store.append_entry(
+    harness.store.append_memories(
         win1.session_id,
-        MemoryEntry(content="User prefers concise calculator outputs.", source="test"),
+        [MemoryItem(content="User prefers concise calculator outputs.", source="test")],
     )
 
     app = SmallestAgentApp(harness=harness, cwd=tmp_path, session_id=win1.session_id)
     async with app.run_test() as pilot:
         chat_input = app.query_one("#chat-input", Input)
-        chat_input.value = "Remember my preference and calculate 6 * 7"
+        chat_input.value = "Remember my calculator preference and calculate 6 * 7"
         await pilot.press("enter")
         await app.workers.wait_for_complete()
         await pilot.pause()
 
         chat_log = app.query_one("#chat-log", RichLog)
         chat_text = "\n".join(line.text for line in chat_log.lines)
-        assert "User: Remember my preference and calculate 6 * 7" in chat_text
+        assert "User: Remember my calculator preference and calculate 6 * 7" in chat_text
         assert "Assistant: Result is 42." in chat_text
         assert "[tool:start]" not in chat_text
         assert '"expression"' not in chat_text
@@ -592,9 +592,9 @@ async def test_tui_multisession_state_reconstruction_and_restart_recovery(tmp_pa
     )
     harness_seed = AgentHarness(tmp_path, adapter_seed, config=cfg, system_prompt="Frozen TUI Prompt")
     harness_seed.create_session(title="Window 1", session_id="win1")
-    harness_seed.store.append_entry(
+    harness_seed.store.append_memories(
         "win1",
-        MemoryEntry(content="Always inspect notes.md before deploying.", source="user_input"),
+        [MemoryItem(content="Always inspect notes.md before deploying.", source="user_input")],
     )
     res_w1, _ = await harness_seed.run_turn("win1", "Read notes and manage todos")
     assert res_w1.status == "completed"

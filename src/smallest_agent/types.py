@@ -547,14 +547,16 @@ class CompactionEntry(_BaseSessionEntry):
         return "\n\n".join(parts)
 
 
-class MemoryEntry(_BaseSessionEntry):
-    type: Literal["memory"] = "memory"
+class MemoryItem(BaseModel, frozen=True):
+    """Human-editable memory entry stored per-session in `memory.md`."""
+
     content: str
-    source: str
+    source: str = "user"
+    timestamp: datetime | None = None
 
 
 SessionEntry = Annotated[
-    SessionHeaderEntry | MessageEntry | CompactionEntry | MemoryEntry,
+    SessionHeaderEntry | MessageEntry | CompactionEntry,
     Field(discriminator="type"),
 ]
 
@@ -586,5 +588,5 @@ class SessionStateSummary(BaseModel, frozen=True):
     compaction_count: int = 0
     active_compaction: CompactionEntry | None = None
     todos: list[dict[str, Any]] = Field(default_factory=list)
-    memories: list[MemoryEntry] = Field(default_factory=list)
+    memories: list[MemoryItem] = Field(default_factory=list)
     traces_count: int = 0

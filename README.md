@@ -40,6 +40,8 @@ cp .env.example .env
 | `COMPACTION_LOW_WATERMARK_RATIO` | `0.50` | 常规压缩失败时降级滑动窗口的目标低水位比例（`< COMPACTION_TRIGGER_RATIO`） |
 | `COMPACTION_PROTECTED_TURNS` | `2` | 常规压缩时强制保留的最近完整原子轮次数（`>= 1`） |
 | `COMPACTION_TIMEOUT_S` | `45.0` | 单次结构化压缩 LLM 调用超时（秒，`> 0`） |
+| `MEMORY_RECALL_TOP_K` | `5` | 每轮最多召回的记忆条数（`>= 0`） |
+| `MEMORY_RECALL_MIN_SCORE` | `0.25` | 记忆召回的最低关键词重合系数阈值（`(0.0, 1.0]`，宁缺毋滥） |
 
 ### 3. 启动 CLI / TUI
 
@@ -110,30 +112,35 @@ harness.py / turn_stream.py
 - **双层事件流与 `thought` 隔离**：`ProviderAdapter` 产出 4 种 `AssistantEvent`，`run_loop()` 与 `TurnStream` 产出成对闭合的 `AgentEvent`（含 `ContextCompactedEvent`）；[`AssistantMessage`](src/smallest_agent/types.py) 显式排除 `thought`，思考过程仅实时展示并写入 `traces.jsonl`。
 - **4 阶段工具 Pipeline 与游标截断**：[`tool_pipeline.py`](src/smallest_agent/runtime/tool_pipeline.py) 执行「调度前取消 → 注册表/参数校验 → 权限/HITL → 超时执行」，并在中断时由 `reconcile_interrupted_tool_calls()` 补齐 1:1 `ToolMessage`；[`read_docs.py`](src/smallest_agent/tools/read_docs.py) 通过 `max_chars=6000` 与 `cursor` 分页控制返回体，配合 `ToolResult.to_llm_content(max_chars=...)` 一次性兜底。
 - **Prefix-Cache-First 与增量压缩**：会话创建时冻结 `SessionHeaderEntry.system_prompt`，历史 `MessageEntry` 入窗保持 append-only；每轮闭环后在 75% 水位触发复用热前缀的 4 节增量结构化压缩（保留最近 2 轮、`revision >= 2` 显式保留 `A -> B` 演进，附带 `DeterministicFacts`），失败降级 50% `sliding_window`；模型返回 `CONTEXT_LENGTH_EXCEEDED` 时执行 1 次禁止滑动窗口的强制结构化压缩恢复。
-- **工作区持久化与 TUI 重建**：状态按 `session_id` 隔离保存在 `<cwd>/.smallest-agent/sessions/<session_id>/{session.jsonl, todos.json, traces.jsonl}`；[`ui/tui_views.py`](src/smallest_agent/ui/tui_views.py) 在新建、切换与重启时重建聊天历史、压缩分割线、水位、摘要、待办、记忆与历史 Trace。
+- **工作区持久化与 TUI 重建**：状态按 `session_id` 隔离保存在 `<cwd>/.smallest-agent/sessions/<session_id>/{session.jsonl, memory.md, todos.json, traces.jsonl}`；[`ui/tui_views.py`](src/smallest_agent/ui/tui_views.py) 在新建、切换与重启时重建聊天历史、压缩分割线、水位、摘要、待办、记忆与历史 Trace。
 
 ---
 
 ## Memory 的召回时机与放置方式
 
-对应 [`src/smallest_agent/turn_stream.py`](src/smallest_agent/turn_stream.py)、[`src/smallest_agent/session/memory.py`](src/smallest_agent/session/memory.py)、[`src/smallest_agent/session/reminders.py`](src/smallest_agent/session/reminders.py) 与 [`src/smallest_agent/session/context.py`](src/smallest_agent/session/context.py) 的实现（详见 [`docs/context-and-session.md`](docs/context-and-session.md) 第 6 节）：
+对应 [`src/smallest_agent/turn_stream.py`](src/smallest_agent/turn_stream.py)、[`src/smallest_agent/session/memory.py`](src/smallest_agent/session/memory.py)、[`src/smallest_agent/session/store.py`](src/smallest_agent/session/store.py)、[`src/smallest_agent/session/reminders.py`](src/smallest_agent/session/reminders.py) 与 [`src/smallest_agent/session/context.py`](src/smallest_agent/session/context.py) 的实现（详见 [`docs/context-and-session.md`](docs/context-and-session.md) 第 6 节）：
 
-### 1. 召回与写入时机
+### 1. 存储位置与写入时机（`memory.md`）
+
+- **独立可编辑文件 `<cwd>/.smallest-agent/sessions/<session_id>/memory.md`**：与 `session.jsonl` / `todos.json` 同级按会话隔离；记忆不再写入 `session.jsonl`。用户可直接打开 `memory.md` 增、删、改条目、标题或注释（无元数据前缀的普通列表行如 `- 偏好用 uv 跑测试` 也会被解析），自动追加写入采用原子写且保留用户原有内容。
+- **每轮结束后提取写入（`TurnEndEvent` 收尾前）**：
+  - 当 `TurnResult.status` 为非 `error` / 非 `interrupted` 时，调用 `LightweightMemoryManager.record_turn()` 仅从含记忆线索词（如「记住」「偏好」「以后」「我是」 / `remember`, `prefer`, `my name is` 等）的 `user_input` 提取新记忆（`todo_add` / `read_docs` 工具状态改由 `todos.json` 与 `DeterministicFacts` 承接，不再写入记忆），经去重和截断（默认 280 字符）后以 `- [user_input | <timestamp>] <content>` 原子追加到 `memory.md`。
+
+### 2. 召回时机与「宁缺毋滥」阈值策略
 
 - **每轮执行前召回（`TurnStream` 组装上下文前）**：
-  1. 在取得当前 `session_id` 的会话锁并确保会话存在（冻结 `SessionHeaderEntry.system_prompt`）后，调用 `LightweightMemoryManager.recall(session_id, user_input, store=self._store)`。
-  2. 从 `session.jsonl` 读取该会话历史中的 `MemoryEntry`，按规范化文本去重后，结合 `user_input` 与记忆内容的关键词重合度（ASCII 词元与中文双字/单字切分）及时间戳时效性降序打分，返回前 `top_k`（默认 5）条记忆。
-  3. 将召回结果填入随后发出的 `TurnStartEvent.recalled_memories`，供 UI 与 `traces.jsonl` 观测。
-- **每轮结束后提取写入（`TurnEndEvent` 收尾前）**：
-  - 当 `TurnResult.status` 为非 `error` / 非 `interrupted` 时，调用 `LightweightMemoryManager.record_turn()` 从含记忆线索词（如「记住」「偏好」「以后」「我是」 / `remember`, `prefer`, `my name is` 等）的用户输入，以及成功的 `todo_add`、`read_docs` 工具 `metadata` 锚点中提取新记忆，经去重和截断（默认 280 字符）后作为 `MemoryEntry` 追加写入 `session.jsonl`。
+  1. 在取得当前 `session_id` 的会话锁并冻结会话头后，调用 `LightweightMemoryManager.recall(session_id, user_input, store=self._store)`。
+  2. 从 `memory.md` 解析并去重全部 `MemoryItem`（后行覆盖同行重复），对 `user_input` 与 `item.content` 提取去噪关键词（过滤英文停用词及常见中文虚词/套话，仅保留有效词元与中文双字切分）。
+  3. 计算重合系数 `score = len(matched) / min(len(query_tokens), len(mem_tokens))`，严格过滤 `score >= memory_recall_min_score`（默认 `0.25`）的条目后按相关性降序返回最多 `top_k`（默认 5）条；无重合或未达阈值直接返回 `[]`，绝不强塞无关记忆。
+  4. 将召回结果填入随后发出的 `TurnStartEvent.recalled_memories`，供 UI 与 `traces.jsonl` 观测。
 
-### 2. 放置方式：`UserMessage.reminders` append-only `<system-reminder>`
+### 3. 放置方式：`UserMessage.reminders` append-only `<system-reminder>`
 
 - **为什么不放在顶层 `system_prompt`**：若每轮将动态召回的记忆或摘要拼入顶层 `system_prompt`，只要记忆或摘要变化就会改写请求最前端字节，击穿推理服务端的 **KV Prefix Cache**。
 - **现行 Prefix-Cache-First 放置方式**：
   1. 顶层 `system_prompt` 在创建 Session 时冻结写入 `SessionHeaderEntry.system_prompt`，全会话保持不可变。
-  2. 本轮召回的 `MemoryEntry`（格式化为 `- [Memory] [<source> | <timestamp>] <content>`）连同 Todo 变更/快照、上一轮异常结束边界（`interrupted` / `max_steps` / `error` / `incomplete`）以及滑动窗口降级提醒，由 `build_turn_reminders()` 组装为 append-only `<system-reminder>`，写入**当轮最新 `UserMessage.reminders`** 并随 `MessageEntry` 持久化到 `session.jsonl`。
+  2. 仅当本轮召回非空时，将召回的 `MemoryItem`（格式化为 `- [Memory] [<source> | <timestamp>] <content>` 或 `- [Memory] [<source>] <content>`）连同 Todo 变更/快照、上一轮异常结束边界（`interrupted` / `max_steps` / `error` / `incomplete`）以及滑动窗口降级提醒，由 `build_turn_reminders()` 组装为 append-only `<system-reminder>`，写入**当轮最新 `UserMessage.reminders`** 并随 `MessageEntry` 持久化到 `session.jsonl`；未召回时不产生任何记忆提醒噪音。
 - **核心收益**：
   - **前缀缓存命中**：历史轮次的 `UserMessage.reminders` 一经落盘即永不改写，重放时 `UserMessage.to_llm_content()` 产生 100% 确定性的字节序列，新增提醒仅出现在最新一轮末尾。
-  - **抗压缩语义**：原始 `MemoryEntry` 独立持久化在 `session.jsonl`（不因历史消息压缩而丢失），每轮均按需重新召回并注入当轮最新 `UserMessage.reminders`。
+  - **抗压缩语义**：原始记忆独立持久化在 `memory.md`（不因历史消息压缩而丢失），每轮均按需跨阈值重新召回并注入当轮最新 `UserMessage.reminders`。
   - **UI 双视图隔离**：`UserMessage.to_llm_content()` 仅在线协议发送给 LLM 时拼装 `<compaction_summary>` 与 `<system-reminder>`；TUI 聊天主区与 CLI `/history` 仅渲染纯净 `UserMessage.content`。

@@ -13,7 +13,11 @@ from smallest_agent.session.context import (
     estimate_tool_tokens,
     extract_deterministic_facts,
 )
-from smallest_agent.session.memory import LightweightMemoryManager
+from smallest_agent.session.memory import (
+    LightweightMemoryManager,
+    format_memory_markdown_line,
+    parse_memory_markdown,
+)
 from smallest_agent.session.store import SessionStore
 
 __all__ = [
@@ -30,4 +34,6 @@ __all__ = [
     "estimate_text_tokens",
     "estimate_tool_tokens",
     "extract_deterministic_facts",
+    "format_memory_markdown_line",
+    "parse_memory_markdown",
 ]

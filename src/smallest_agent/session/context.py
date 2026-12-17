@@ -60,7 +60,7 @@ from smallest_agent.session.tokens import (
 from smallest_agent.types import (
     ContextSnapshot,
     DeterministicFacts,
-    MemoryEntry,
+    MemoryItem,
     Message,
     MessageEntry,
     TokenUsage,
@@ -107,7 +107,7 @@ class WindowContextBuilder:
         *,
         base_system_prompt: str,
         store: SessionStore,
-        recalled_memories: Sequence[MemoryEntry] = (),
+        recalled_memories: Sequence[MemoryItem] = (),
         tools: Sequence[ToolDefinition] = (),
         latest_usage: TokenUsage | None = None,
         subsequent_messages: Sequence[Message] = (),

@@ -34,7 +34,7 @@ from smallest_agent.types import (
     ContextCompactedEvent,
     DeterministicFacts,
     LLMRequest,
-    MemoryEntry,
+    MemoryItem,
     MessageEntry,
     SessionHeaderEntry,
     SessionStateSummary,
@@ -396,10 +396,13 @@ async def test_get_chat_history_filters_tool_header_memory_and_optional_compacti
 
     entries_before = harness.store.load_entries("sess_hist")
     first_kept = entries_before[1].entry_id
+    harness.store.append_memories(
+        "sess_hist",
+        [MemoryItem(content="User prefers concise math answers.", source="turn_1")],
+    )
     harness.store.append_entries(
         "sess_hist",
         [
-            MemoryEntry(content="User prefers concise math answers.", source="turn_1"),
             CompactionEntry(
                 summary="Earlier arithmetic.",
                 first_kept_entry_id=first_kept,
@@ -417,7 +420,7 @@ async def test_get_chat_history_filters_tool_header_memory_and_optional_compacti
         for item in chat_only
     )
     assert not any(isinstance(item, SessionHeaderEntry) for item in chat_only)
-    assert not any(isinstance(item, MemoryEntry) for item in chat_only)
+    assert len(harness.get_memories("sess_hist")) == 1
 
     with_compaction = harness.get_chat_history("sess_hist", include_compaction=True)
     assert len(with_compaction) == 4
@@ -865,7 +868,7 @@ async def test_session_state_aggregation_and_non_mutating_inspect(tmp_path: Path
     assert persisted.header.system_prompt == "Frozen State Prompt"
     assert len(persisted.compactions) == 1
     assert persisted.active_compaction == comp_entry
-    assert len(persisted.memories) == 2
+    assert len(persisted.memories) == 1
     assert len(persisted.todos) == 1
     assert persisted.todos[0]["id"] == "todo_1"
     assert persisted.todos[0]["title"] == "Keep state intact"
@@ -888,7 +891,7 @@ async def test_session_state_aggregation_and_non_mutating_inspect(tmp_path: Path
     assert summary.compaction_count == 1
     assert summary.active_compaction == comp_entry
     assert summary.todos == persisted.todos
-    assert len(summary.memories) == 2
+    assert len(summary.memories) == 1
     assert summary.traces_count == len(harness_2.read_traces("s_state"))
 
     # Inspecting state MUST NOT mutate _seen_sessions or falsely clear is_resume!

@@ -37,7 +37,7 @@ from smallest_agent.types import (
     ContextCompactedEvent,
     ErrorInfo,
     LLMRequest,
-    MemoryEntry,
+    MemoryItem,
     Message,
     MessageEntry,
     ProtocolValidationError,
@@ -397,7 +397,7 @@ class TurnStream:
             return None, None
         return detect_previous_turn_abnormality(entries), None
 
-    def _recall_memories_best_effort(self) -> list[MemoryEntry]:
+    def _recall_memories_best_effort(self) -> list[MemoryItem]:
         if self._memory_manager is None:
             return []
         try:
@@ -420,7 +420,7 @@ class TurnStream:
                 store=self._store,
             )
             if new_memories:
-                self._store.append_entries(self.session_id, new_memories)
+                self._store.append_memories(self.session_id, new_memories)
         except Exception:
             pass
 

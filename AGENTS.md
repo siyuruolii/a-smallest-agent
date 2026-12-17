@@ -64,13 +64,13 @@ tests/                         # Offline unit & integration tests (zero API key 
 
 ## State, Context & Memory Invariants
 
-- **Workspace-Anchored Storage**: `<cwd>/.smallest-agent/sessions/<session_id>/{session.jsonl, todos.json, traces.jsonl}`.
-- **Events vs. Durable Facts**: `AgentEvent` is ephemeral streaming output; `SessionEntry` (`SessionHeaderEntry`, `MessageEntry`, `CompactionEntry`, `MemoryEntry`) is append-only durable history in `session.jsonl`.
+- **Workspace-Anchored Storage**: `<cwd>/.smallest-agent/sessions/<session_id>/{session.jsonl, memory.md, todos.json, traces.jsonl}`.
+- **Events vs. Durable Facts**: `AgentEvent` is ephemeral streaming output; `SessionEntry` (`SessionHeaderEntry`, `MessageEntry`, `CompactionEntry`) is append-only durable history in `session.jsonl`, while human-editable session memories live in `memory.md` (`MemoryItem`).
 - **Prefix-Cache-First History**: Freeze `SessionHeaderEntry.system_prompt` on creation (legacy empty headers fall back to `base_system_prompt`); keep persisted `MessageEntry` bytes append-only; truncate large tool outputs at the tool layer (`read_docs`/`list_docs` cursors) plus one-time `ToolResult.to_llm_content(max_chars)`.
 - **Protocol Validity & Isolation**: `AssistantMessage.tool_calls` must pair 1:1 with `ToolMessage`s (`validate_protocol_sequence`); mid-turn interruption synthesizes empty `ToolResult(ok=False, output="", error="用户中断", interrupted=True)`; `thought` never enters `AssistantMessage` or prompts (live UI + `traces.jsonl` only).
-- **Dynamic State via `<system-reminder>`**: Pre-turn recalled `MemoryEntry` items, todo deltas/snapshots, prior abnormal boundaries (`interrupted`/`max_steps`/`error`), and sliding-window notices append to `UserMessage.reminders` (persisted in `session.jsonl`, hidden from chat UI rendering of `UserMessage.content`).
+- **Dynamic State via `<system-reminder>`**: Pre-turn threshold-recalled `MemoryItem` items from `memory.md`, todo deltas/snapshots, prior abnormal boundaries (`interrupted`/`max_steps`/`error`), and sliding-window notices append to `UserMessage.reminders` (persisted in `session.jsonl`, hidden from chat UI rendering of `UserMessage.content`).
 - **Compaction & Overflow Recovery**: Post-turn check at `compaction_trigger_ratio` (`0.75`) runs 4-section structured compaction preserving recent `compaction_protected_turns` (`2`), `A -> B` evolution on `revision >= 2`, and `DeterministicFacts`, falling back to atomic-turn `sliding_window` (`0.50`) only on threshold failure. On `ProviderError(code="CONTEXT_LENGTH_EXCEEDED")`, `TurnStream` runs one forced structured compaction (`2 -> 1 -> 0` protected turns, no sliding-window fallback) and retries; failure emits `CONTEXT_OVERFLOW_COMPACTION_FAILED`.
-- **TUI Multi-Session Reconstruction**: Mount, switch, and restart reconstruct chat history, compaction dividers, context usage %, `Summary` + `DeterministicFacts`, isolated `todos.json`, `MemoryEntry`, and `traces.jsonl`.
+- **TUI Multi-Session Reconstruction**: Mount, switch, and restart reconstruct chat history, compaction dividers, context usage %, `Summary` + `DeterministicFacts`, isolated `todos.json`, `memory.md` (`MemoryItem`), and `traces.jsonl`.
 
 ## Verification
 

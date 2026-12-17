@@ -24,7 +24,7 @@ from smallest_agent.types import (
     CompactionEntry,
     ContextCompactedEvent,
     LLMRequest,
-    MemoryEntry,
+    MemoryItem,
     MessageEntry,
     SessionHeaderEntry,
     TokenUsage,
@@ -97,7 +97,12 @@ async def test_multiturn_compaction_folding_and_fixed_slot_ordering(tmp_path: Pa
 
     compaction_events_seen: list[ContextCompactedEvent] = []
     for turn_idx in range(2, 10):
-        res, events = await harness.run_turn("s_compact", f"第 {turn_idx} 个问题：请确认进度 {turn_idx}")
+        prompt = (
+            "第 9 个问题：请用简明扼要的方式确认进度 9"
+            if turn_idx == 9
+            else f"第 {turn_idx} 个问题：请确认进度 {turn_idx}"
+        )
+        res, events = await harness.run_turn("s_compact", prompt)
         assert res.status == "completed"
         compaction_events_seen.extend(
             ev for ev in events if isinstance(ev, ContextCompactedEvent)
@@ -386,7 +391,8 @@ async def test_restart_reconstruction_memory_dedup_and_chat_history_filtering(
     memories_after_first = harness_1.get_memories("s_restart")
     contents = [m.content for m in memories_after_first]
     assert contents.count("Remember I prefer concise answers and read notes.md") == 1
-    assert any(m.source == "tool:read_docs" and "notes.md" in m.content for m in memories_after_first)
+    assert all(m.source == "user_input" for m in memories_after_first)
+    assert not any(m.source == "tool:read_docs" for m in memories_after_first)
 
     # Simulate process restart with a fresh harness instance.
     adapter_2 = FakeAdapter(
@@ -408,9 +414,9 @@ async def test_restart_reconstruction_memory_dedup_and_chat_history_filtering(
     assert "<system-reminder>" in rendered_user
     assert "[Memory]" in rendered_user
     assert "notes.md" in rendered_user
-    assert "tool:read_docs" in rendered_user
+    assert "user_input" in rendered_user
 
-    # get_chat_history(include_compaction=False) excludes ToolMessage, MemoryEntry, and CompactionEntry.
+    # get_chat_history(include_compaction=False) excludes ToolMessage and CompactionEntry.
     harness_2.store.append_entry(
         "s_restart",
         CompactionEntry(
@@ -422,7 +428,6 @@ async def test_restart_reconstruction_memory_dedup_and_chat_history_filtering(
     chat_only = harness_2.get_chat_history("s_restart", include_compaction=False)
     assert all(isinstance(item, MessageEntry) for item in chat_only)
     assert all(item.message.role in ("user", "assistant") for item in chat_only)
-    assert not any(isinstance(item, MemoryEntry) for item in chat_only)
     assert not any(isinstance(item, CompactionEntry) for item in chat_only)
     assert not any(isinstance(item, SessionHeaderEntry) for item in chat_only)
 
@@ -430,36 +435,38 @@ async def test_restart_reconstruction_memory_dedup_and_chat_history_filtering(
     assert any(isinstance(item, CompactionEntry) for item in with_comp)
 
 
-def test_memory_recall_scores_keyword_overlap_above_recency(tmp_path: Path) -> None:
+def test_memory_recall_scores_keyword_overlap_and_drops_unrelated(tmp_path: Path) -> None:
     store = SessionStore(tmp_path)
     store.create_session(session_id="s_mem")
     base_time = datetime(2026, 12, 16, 10, 0, tzinfo=timezone.utc)
-    store.append_entries(
+    store.append_memories(
         "s_mem",
         [
-            MemoryEntry(
+            MemoryItem(
                 content="User prefers metric units for weather.",
                 source="user_input",
                 timestamp=base_time,
             ),
-            MemoryEntry(
-                content="Created todo todo_1: Buy groceries",
-                source="tool:todo_add",
+            MemoryItem(
+                content="Deploy services with uv sync.",
+                source="user_input",
                 timestamp=base_time + timedelta(minutes=1),
             ),
-            MemoryEntry(
-                content="Created todo todo_2: Prepare release notes",
-                source="tool:todo_add",
+            MemoryItem(
+                content="Prepare release notes before Friday.",
+                source="user_input",
                 timestamp=base_time + timedelta(minutes=2),
             ),
         ],
     )
 
-    mgr = LightweightMemoryManager(top_k=2)
+    mgr = LightweightMemoryManager(top_k=2, min_score=0.25)
     recalled = mgr.recall("s_mem", "What units should weather use?", store=store)
-    assert len(recalled) == 2
+    assert len(recalled) == 1
     assert recalled[0].content == "User prefers metric units for weather."
-    assert recalled[1].content == "Created todo todo_2: Prepare release notes"
+
+    # Completely unrelated query must return [] rather than forcing top_k noise.
+    assert mgr.recall("s_mem", "Calculate 12 * 34", store=store) == []
 
     # Empty turn_result with error status should not extract memories.
     err_result = TurnResult(turn_id="t1", session_id="s_mem", status="error")
@@ -476,13 +483,20 @@ async def test_harness_from_config_and_helpers(tmp_path: Path) -> None:
     assert isinstance(default_harness.memory_manager, LightweightMemoryManager)
     assert default_harness.config.openai_model == "gpt-test-mini"
 
-    # With injected FakeAdapter, runs offline end-to-end and exposes get_entries / get_memories.
+    # With injected FakeAdapter, runs offline end-to-end and writes memory.md (not session.jsonl).
     fake = FakeAdapter(steps=[AssistantDone(text="收到。", finish_reason="stop")])
     harness = AgentHarness.from_config(cfg, cwd=tmp_path, adapter=fake)
     res, _ = await harness.run_turn("s_cfg", "记住：我是后端工程师")
     assert res.status == "completed"
-    assert len(harness.get_memories("s_cfg")) == 1
-    assert any(isinstance(e, MemoryEntry) for e in harness.get_entries("s_cfg"))
+    memories = harness.get_memories("s_cfg")
+    assert len(memories) == 1
+    assert memories[0].content == "记住：我是后端工程师"
+    mem_path = harness.get_memory_path("s_cfg")
+    assert mem_path.name == "memory.md"
+    assert mem_path.exists()
+    raw_session = harness.store.session_path("s_cfg").read_text(encoding="utf-8")
+    assert '"type":"memory"' not in raw_session
+    assert '"type": "memory"' not in raw_session
 
 
 def _extract_imports(file_path: Path) -> list[str]:
@@ -729,3 +743,140 @@ async def test_post_compaction_reinjects_open_todos_without_spamming_next_turn(
     assert isinstance(u3, UserMessage) and isinstance(u4, UserMessage)
     assert any("[Todos]" in r and "todo_1: Ship Slice 10" in r for r in u3.reminders)
     assert u4.reminders == []
+
+
+async def test_memory_markdown_user_edits_preserved_and_recalled(tmp_path: Path) -> None:
+    adapter = FakeAdapter(
+        steps=[
+            AssistantDone(text="已记录数据库偏好。", finish_reason="stop"),
+            AssistantDone(text="已按照测试工具偏好执行。", finish_reason="stop"),
+            AssistantDone(text="这是无关天气回答。", finish_reason="stop"),
+        ]
+    )
+    harness = AgentHarness(tmp_path, adapter, system_prompt="Base")
+
+    res1, _ = await harness.run_turn("s_edit", "记住：本地开发默认连接 PostgreSQL 数据库")
+    assert res1.status == "completed"
+
+    mem_path = harness.get_memory_path("s_edit")
+    assert mem_path.exists()
+    original_md = mem_path.read_text(encoding="utf-8")
+
+    # User hand-edits memory.md with a heading, HTML comment, plain bullet, and plain line.
+    custom_md = (
+        f"{original_md}"
+        "\n## Manual Notes\n"
+        "<!-- keep this comment intact -->\n"
+        "- 以后跑测试一律使用 uv run pytest\n"
+        "1. 团队文档统一放 docs 目录\n"
+    )
+    mem_path.write_text(custom_md, encoding="utf-8")
+
+    # Query matching user-edited bullet recalls it cleanly as source="user".
+    res2, ev2 = await harness.run_turn("s_edit", "记住：运行 uv pytest 测试时顺便检查覆盖率")
+    assert res2.status == "completed"
+    req2_user = adapter.requests[1].messages[-1]
+    assert isinstance(req2_user, UserMessage)
+    assert any("uv run pytest" in r and "[user]" in r for r in req2_user.reminders)
+    assert any("uv run pytest" in m for m in ev2[0].recalled_memories)  # type: ignore[union-attr]
+
+    # Auto-append from turn 2 must preserve user's custom headings/comments/bullets byte-for-byte.
+    after_append_md = mem_path.read_text(encoding="utf-8")
+    assert after_append_md.startswith(custom_md)
+    assert "<!-- keep this comment intact -->" in after_append_md
+    assert "## Manual Notes" in after_append_md
+
+    # Deleting a line from memory.md immediately stops recalling it; unrelated query injects nothing.
+    mem_path.write_text("# Session Memory\n\n- 仅保留 PostgreSQL 连接配置\n", encoding="utf-8")
+    res3, _ = await harness.run_turn("s_edit", "查询杭州明天天气")
+    assert res3.status == "completed"
+    req3_user = adapter.requests[2].messages[-1]
+    assert isinstance(req3_user, UserMessage)
+    assert not any("[Memory]" in r for r in req3_user.reminders)
+
+
+async def test_memory_threshold_filters_noise_and_tool_chatter_and_isolates_sessions(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "notes.md").write_text("hello world\n", encoding="utf-8")
+
+    # 1. Tool calls (todo_add / read_docs) no longer pollute memory.md
+    adapter_tools = FakeAdapter(
+        steps=[
+            AssistantDone(
+                text="",
+                tool_calls=[
+                    ToolCall(
+                        id="c_todo",
+                        name="todo_add",
+                        arguments={"title": "Buy milk"},
+                        raw_arguments='{"title":"Buy milk"}',
+                    ),
+                    ToolCall(
+                        id="c_doc",
+                        name="read_docs",
+                        arguments={"path": "notes.md"},
+                        raw_arguments='{"path":"notes.md"}',
+                    ),
+                ],
+                finish_reason="tool_calls",
+            ),
+            AssistantDone(text="工具执行完成。", finish_reason="stop"),
+        ]
+    )
+    harness_tools = AgentHarness(tmp_path, adapter_tools, system_prompt="Base")
+    await harness_tools.run_turn("s_tools", "帮我加一个买牛奶待办并读 notes.md")
+    assert harness_tools.get_memories("s_tools") == []
+    assert not harness_tools.get_memory_path("s_tools").exists()
+
+    # 2. Strict threshold & noise filtering ("宁缺毋滥")
+    store = SessionStore(tmp_path)
+    store.create_session(session_id="s_thresh")
+    store.append_memories(
+        "s_thresh",
+        [
+            MemoryItem(content="记住：我喜欢喝拿铁咖啡", source="user_input"),
+            MemoryItem(
+                content="Remember the deployment pipeline uses docker buildx for arm64 images",
+                source="user_input",
+            ),
+        ],
+    )
+    mgr = LightweightMemoryManager(top_k=5, min_score=0.25)
+
+    # Single-char CJK noise ("我"/"的"/"在") and cue words ("记住"/"什么") must NOT trigger recall.
+    assert mgr.recall("s_thresh", "我在想今天做什么", store=store) == []
+    # English stopwords ("the", "for") must NOT trigger recall.
+    assert mgr.recall("s_thresh", "What is the plan for lunch?", store=store) == []
+    # Long query with 1 incidental keyword out of 6+ tokens -> 1/6 = 0.167 < 0.25 -> filtered out.
+    assert (
+        mgr.recall(
+            "s_thresh",
+            "Explain python async cancel handler architecture images",
+            store=store,
+        )
+        == []
+    )
+    # Relevant query passes threshold cleanly.
+    hits = mgr.recall("s_thresh", "arm64 docker buildx", store=store)
+    assert len(hits) == 1
+    assert "docker buildx" in hits[0].content
+
+    # Configurable min_score via AgentConfig
+    strict_cfg = load_config(memory_recall_top_k=3, memory_recall_min_score=0.9)
+    strict_harness = AgentHarness(tmp_path, FakeAdapter(steps=[]), config=strict_cfg)
+    assert isinstance(strict_harness.memory_manager, LightweightMemoryManager)
+    assert strict_harness.memory_manager.min_score == 0.9
+    # Partial overlap (1/3 = 0.33 < 0.9) is rejected when threshold is raised to 0.9.
+    assert strict_harness.memory_manager.recall("s_thresh", "拿铁价格多少", store=store) == []
+
+    # 3. Session isolation: s_other has its own empty memory.md and cannot recall s_thresh's items.
+    assert mgr.recall("s_other", "arm64 docker buildx", store=store) == []
+
+    # 4. Markdown link bullet must not be misparsed as [source] metadata.
+    from smallest_agent.session import parse_memory_markdown
+
+    parsed_links = parse_memory_markdown("- [Python docs](https://docs.python.org) are primary reference\n")
+    assert len(parsed_links) == 1
+    assert parsed_links[0].source == "user"
+    assert parsed_links[0].content == "[Python docs](https://docs.python.org) are primary reference"

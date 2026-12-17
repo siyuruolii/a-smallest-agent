@@ -10,19 +10,22 @@ from smallest_agent.session.facts import _TODO_MUTATING_TOOLS
 from smallest_agent.types import (
     AssistantMessage,
     CompactionEntry,
-    MemoryEntry,
+    MemoryItem,
     MessageEntry,
     SessionEntry,
     ToolMessage,
 )
 
 
-def format_memory_reminders(recalled_memories: Sequence[MemoryEntry]) -> list[str]:
-    """Format recalled `MemoryEntry` items for `<system-reminder>` injection."""
-    return [
-        f"[Memory] [{mem.source} | {mem.timestamp.isoformat()}] {mem.content}"
-        for mem in recalled_memories
-    ]
+def format_memory_reminders(recalled_memories: Sequence[MemoryItem]) -> list[str]:
+    """Format recalled `MemoryItem` records for `<system-reminder>` injection."""
+    lines: list[str] = []
+    for mem in recalled_memories:
+        if mem.timestamp is not None:
+            lines.append(f"[Memory] [{mem.source} | {mem.timestamp.isoformat()}] {mem.content}")
+        else:
+            lines.append(f"[Memory] [{mem.source}] {mem.content}")
+    return lines
 
 
 def format_todo_reminder(
@@ -111,7 +114,7 @@ def format_sliding_window_reminder(fallback_reason: str | None = None) -> str:
 
 def build_turn_reminders(
     *,
-    recalled_memories: Sequence[MemoryEntry] = (),
+    recalled_memories: Sequence[MemoryItem] = (),
     todos: Sequence[Mapping[str, Any]] = (),
     todos_changed: bool = False,
     is_resume: bool = False,
