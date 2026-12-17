@@ -161,6 +161,29 @@ class SessionStore:
         self.append_entry(sid, header)
         return header
 
+    def ensure_session_entries(
+        self,
+        session_id: str,
+        title: str = "",
+        system_prompt: str = "",
+        context_window_tokens: int | None = None,
+    ) -> tuple[SessionHeaderEntry, list[SessionEntry]]:
+        """Return `(header, entries)` for `session_id`, initializing `session.jsonl` if missing."""
+        sid = _validate_session_id(session_id)
+        entries = self.load_entries(sid)
+        for entry in entries:
+            if isinstance(entry, SessionHeaderEntry):
+                return entry, entries
+        header = SessionHeaderEntry(
+            session_id=sid,
+            title=title,
+            system_prompt=system_prompt,
+            context_window_tokens=context_window_tokens,
+        )
+        self.append_entry(sid, header)
+        entries.append(header)
+        return header, entries
+
     def ensure_session(
         self,
         session_id: str,
@@ -169,18 +192,12 @@ class SessionStore:
         context_window_tokens: int | None = None,
     ) -> SessionHeaderEntry:
         """Return the existing `SessionHeaderEntry`, or initialize the session if missing."""
-        sid = _validate_session_id(session_id)
-        if self.session_exists(sid):
-            for entry in self.load_entries(sid):
-                if isinstance(entry, SessionHeaderEntry):
-                    return entry
-        header = SessionHeaderEntry(
-            session_id=sid,
+        header, _ = self.ensure_session_entries(
+            session_id,
             title=title,
             system_prompt=system_prompt,
             context_window_tokens=context_window_tokens,
         )
-        self.append_entry(sid, header)
         return header
 
     def load_todos_snapshot(self, session_id: str) -> list[dict[str, Any]]:

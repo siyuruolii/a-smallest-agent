@@ -1000,3 +1000,39 @@ async def test_driver_chat_run_chat_prepare_context_and_aclose_releases_lock(
     res2, _ = await run_chat(harness, "s_aclose", "Third turn")
     assert res2.status == "completed"
     assert res2.final_answer == "Run chat complete."
+
+
+def test_prepare_turn_context_loads_entries_once_per_turn(tmp_path: Path) -> None:
+    class _CountingStore(SessionStore):
+        def __init__(self, cwd: Path) -> None:
+            super().__init__(cwd)
+            self.load_calls = 0
+
+        def load_entries(self, session_id: str) -> list[Any]:
+            self.load_calls += 1
+            return super().load_entries(session_id)
+
+    store = _CountingStore(tmp_path)
+    harness = AgentHarness(
+        tmp_path,
+        FakeAdapter(steps=[]),
+        store=store,
+        system_prompt="Frozen sys",
+    )
+
+    prepared1 = harness.prepare_turn_context("s_once", "First message", turn_id="t1")
+    assert store.load_calls == 1
+    assert prepared1.context.system_prompt == "Frozen sys"
+    assert prepared1.context.history == []
+    assert prepared1.user_entry.message.content == "First message"
+
+    store.append_entry("s_once", MessageEntry(message=AssistantMessage(content="Ack")))
+    store.load_calls = 0
+
+    prepared2 = harness.prepare_turn_context("s_once", "Second message", turn_id="t2")
+    assert store.load_calls == 1
+    assert prepared2.context.system_prompt == "Frozen sys"
+    assert [m.role for m in prepared2.context.history] == ["user", "assistant"]
+    assert prepared2.context.history[0].content == "First message"
+    assert prepared2.context.history[1].content == "Ack"
+    assert prepared2.user_entry.message.content == "Second message"

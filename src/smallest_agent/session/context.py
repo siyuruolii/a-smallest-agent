@@ -63,6 +63,7 @@ from smallest_agent.types import (
     MemoryItem,
     Message,
     MessageEntry,
+    SessionEntry,
     TokenUsage,
     ToolDefinition,
     UserMessage,
@@ -107,6 +108,7 @@ class WindowContextBuilder:
         *,
         base_system_prompt: str,
         store: SessionStore,
+        entries: Sequence[SessionEntry] | None = None,
         recalled_memories: Sequence[MemoryItem] = (),
         tools: Sequence[ToolDefinition] = (),
         latest_usage: TokenUsage | None = None,
@@ -115,9 +117,11 @@ class WindowContextBuilder:
         previous_turn_error: str | None = None,
     ) -> ContextSnapshot:
         """Deterministically reconstruct active window without triggering LLM compaction."""
-        entries = store.load_entries(session_id)
-        frozen_system_prompt = _resolve_frozen_system_prompt(entries, base_system_prompt)
-        latest_compaction, _, active_entries = _slice_active_after_compaction(entries)
+        resolved_entries: list[SessionEntry] = (
+            list(entries) if entries is not None else store.load_entries(session_id)
+        )
+        frozen_system_prompt = _resolve_frozen_system_prompt(resolved_entries, base_system_prompt)
+        latest_compaction, _, active_entries = _slice_active_after_compaction(resolved_entries)
 
         history: list[Message] = [entry.message for entry in active_entries]
         compaction_block = latest_compaction.render_block() if latest_compaction is not None else ""
@@ -127,19 +131,19 @@ class WindowContextBuilder:
         validate_protocol_sequence(history)
 
         todos = store.load_todos_snapshot(session_id)
-        has_prior_messages = any(isinstance(e, MessageEntry) for e in entries)
+        has_prior_messages = any(isinstance(e, MessageEntry) for e in resolved_entries)
         is_resume = (session_id not in self._seen_sessions) and has_prior_messages
         prev_todos = self._last_todos_by_session.get(session_id)
         todos_changed = (
-            previous_turn_mutated_todos(entries)
+            previous_turn_mutated_todos(resolved_entries)
             or (prev_todos is not None and todos != prev_todos)
             or (prev_todos is None and not is_resume and bool(todos))
         )
-        post_compaction = is_post_compaction_boundary(entries)
+        post_compaction = is_post_compaction_boundary(resolved_entries)
         resolved_prev_status = (
             previous_turn_status
             if previous_turn_status is not None
-            else detect_previous_turn_abnormality(entries)
+            else detect_previous_turn_abnormality(resolved_entries)
         )
         reminders = build_turn_reminders(
             recalled_memories=recalled_memories,

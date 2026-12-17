@@ -651,7 +651,7 @@ class AgentHarness:
         """Assemble `AgentContext`, persist the incoming `UserMessage`, and build `TurnStartEvent`."""
         effective_max_steps = max_steps if max_steps is not None else self.config.max_steps
         effective_model = model if model is not None else self.config.openai_model
-        header = self.store.ensure_session(
+        header, entries_before = self.store.ensure_session_entries(
             session_id,
             title=session_title,
             system_prompt=self.system_prompt,
@@ -660,7 +660,6 @@ class AgentHarness:
         effective_base_prompt = (
             header.system_prompt if header.system_prompt != "" else self.system_prompt
         )
-        entries_before = self.store.load_entries(session_id)
         traces_before = self.tracer.read_traces(session_id)
         tool_definitions = self.registry.definitions()
         recalled = self._recall_memories_best_effort(session_id, user_input)
@@ -677,6 +676,7 @@ class AgentHarness:
                 user_input,
                 base_system_prompt=effective_base_prompt,
                 store=self.store,
+                entries=entries_before,
                 recalled_memories=recalled,
                 tools=tool_definitions,
                 latest_usage=turn_start_usage,
