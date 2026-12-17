@@ -21,7 +21,8 @@ from smallest_agent.config import (
     overridden_global_keys,
     set_active_model_profile,
 )
-from smallest_agent.harness import AgentHarness, TurnStream
+from smallest_agent.driver import TurnStream, chat
+from smallest_agent.harness import AgentHarness
 from smallest_agent.types import (
     AgentEvent,
     AssistantEndEvent,
@@ -587,7 +588,7 @@ async def run_cli(
             continue
 
         try:
-            stream = resolved_harness.stream_turn(current_session_id, stripped)
+            stream = chat(resolved_harness, current_session_id, stripped)
             if on_stream is not None:
                 on_stream(stream)
             await stream_cli_turn(stream, write, use_ansi=use_ansi)

@@ -7,7 +7,7 @@ Architectural invariants, tech stack, and module boundaries for `a-smallest-agen
 - **Runtime & Packaging**: Python 3.13 via `uv` (`pyproject.toml`), `pytest`, and `python-dotenv`.
 - **Contracts**: `pydantic` v2 for tool schemas, config, events, session entries, memory, and trace records.
 - **LLM Transport**: `openai.AsyncOpenAI` behind thin `llm/base.py::ProviderAdapter` (`AssistantEvent` narrow waist).
-- **Execution**: Stateless async generator `runtime/loop.py` + `runtime/tool_pipeline.py`; stateful `harness.py` / `turn_stream.py` single entry point for CLI and native-async `textual` TUI (no `thread=True` workers).
+- **Execution**: Stateless async generator `runtime/loop.py` + `runtime/tool_pipeline.py`; stateful `harness.py` (`AgentHarness` context assembly, loop orchestration & persistence) behind `driver.py` (`chat` / `run_chat` / `TurnStream`) entry point for CLI and native-async `textual` TUI (no `thread=True` workers).
 - **Guardrails**: Built from scratch (zero `langgraph`/`openhands`/`openclaw`/`PI`/Assistants APIs); credentials only via `.env`/env vars (`.env` and `.smallest-agent/` gitignored).
 
 ## Repository Boundaries & Dependency Order
@@ -16,12 +16,13 @@ Keep modules single-purpose and flat (max 1 subpackage layer). Detailed contract
 
 Strict one-way layering (lower layers never import higher layers):
 
-`config.py` / `types.py` ← `llm/` & `tools/` ← `runtime/` & `session/` ← `harness.py` & `turn_stream.py` ← `ui/`
+`config.py` / `types.py` ← `llm/` & `tools/` ← `runtime/` & `session/` ← `harness.py` ← `driver.py` ← `ui/`
 
-- `session/*.py` never imports `llm/`, `tools/`, `runtime/`, `harness.py`, `turn_stream.py`, or `ui/`.
-- `runtime/*.py` never imports `session/`, `harness.py`, `turn_stream.py`, or `ui/` (`runtime/tracer.py` never imports `llm/` or `tools/`).
-- `harness.py` and `turn_stream.py` never import `ui/`.
-- `ui/*.py` never imports `openai`, `llm/`, `tools/`, `runtime/`, or `session/`; it interacts only via `harness.py`, `config.py`, and `types.py`.
+- `session/*.py` never imports `llm/`, `tools/`, `runtime/`, `harness.py`, `driver.py`, or `ui/`.
+- `runtime/*.py` never imports `session/`, `harness.py`, `driver.py`, or `ui/` (`runtime/tracer.py` never imports `llm/` or `tools/`).
+- `harness.py` never imports `driver.py` or `ui/`.
+- `driver.py` never imports `ui/`, `llm/`, `tools/`, `runtime/`, `session/`, or `openai`; it delegates strictly through `harness.py`.
+- `ui/*.py` never imports `openai`, `llm/`, `tools/`, `runtime/`, or `session/`; it interacts only via `driver.py`, `harness.py`, `config.py`, and `types.py`.
 
 ```text
 src/smallest_agent/
@@ -52,8 +53,8 @@ src/smallest_agent/
 │   ├── reminders.py           # <system-reminder> builders (memories, todos, abnormal turns, fallback)
 │   ├── compaction.py          # Atomic turn grouping, 4-section structured compaction & sliding-window fallback
 │   └── memory.py              # LightweightMemoryManager (rule extraction & keyword+recency recall)
-├── harness.py                 # Stateful orchestrator entry point (AgentHarness) & re-exports
-├── turn_stream.py             # TurnStream execution, per-session lock, persistence & overflow recovery
+├── harness.py                 # Stateful orchestrator (AgentHarness, PreparedTurn, context assembly, persistence & overflow recovery)
+├── driver.py                  # Top-level streaming entry points (`chat`, `run_chat`, thin cancellable `TurnStream` handle)
 └── ui/
     ├── asa.py                 # Unified `asa` launcher routing to tui / cli / config
     ├── config_cli.py          # Interactive CLI setup wizard, model list & masked config summary
@@ -73,7 +74,7 @@ tests/                         # Offline unit & integration tests (zero API key 
 - **Prefix-Cache-First History**: Freeze `SessionHeaderEntry.system_prompt` on creation (legacy empty headers fall back to `base_system_prompt`); keep persisted `MessageEntry` bytes append-only; truncate large tool outputs at the tool layer (`read_docs`/`list_docs` cursors) plus one-time `ToolResult.to_llm_content(max_chars)`.
 - **Protocol Validity & Isolation**: `AssistantMessage.tool_calls` must pair 1:1 with `ToolMessage`s (`validate_protocol_sequence`); mid-turn interruption synthesizes empty `ToolResult(ok=False, output="", error="用户中断", interrupted=True)`; `thought` never enters `AssistantMessage` or prompts (live UI + `traces.jsonl` only).
 - **Dynamic State via `<system-reminder>`**: Pre-turn threshold-recalled `MemoryItem` items from `memory.md`, todo deltas/snapshots, prior abnormal boundaries (`interrupted`/`max_steps`/`error`), and sliding-window notices append to `UserMessage.reminders` (persisted in `session.jsonl`, hidden from chat UI rendering of `UserMessage.content`).
-- **Compaction & Overflow Recovery**: Post-turn check at `compaction_trigger_ratio` (`0.75`) runs 4-section structured compaction preserving recent `compaction_protected_turns` (`2`), `A -> B` evolution on `revision >= 2`, and `DeterministicFacts`, falling back to atomic-turn `sliding_window` (`0.50`) only on threshold failure. On `ProviderError(code="CONTEXT_LENGTH_EXCEEDED")`, `TurnStream` runs one forced structured compaction (`2 -> 1 -> 0` protected turns, no sliding-window fallback) and retries; failure emits `CONTEXT_OVERFLOW_COMPACTION_FAILED`.
+- **Compaction & Overflow Recovery**: Post-turn check at `compaction_trigger_ratio` (`0.75`) runs 4-section structured compaction preserving recent `compaction_protected_turns` (`2`), `A -> B` evolution on `revision >= 2`, and `DeterministicFacts`, falling back to atomic-turn `sliding_window` (`0.50`) only on threshold failure. On `ProviderError(code="CONTEXT_LENGTH_EXCEEDED")`, `AgentHarness.execute_turn` runs one forced structured compaction (`2 -> 1 -> 0` protected turns, no sliding-window fallback) and retries; failure emits `CONTEXT_OVERFLOW_COMPACTION_FAILED`.
 - **TUI Multi-Session Reconstruction**: Mount, switch, and restart reconstruct chat history, compaction dividers, context usage %, `Summary` + `DeterministicFacts`, isolated `todos.json`, `memory.md` (`MemoryItem`), and `traces.jsonl`.
 
 ## Verification

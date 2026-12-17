@@ -11,6 +11,7 @@ import pytest
 from textual.widgets import RichLog, Static
 
 from smallest_agent.config import load_config
+from smallest_agent.driver import chat
 from smallest_agent.harness import AgentHarness
 from smallest_agent.llm.fake_adapter import FakeAdapter
 from smallest_agent.runtime.loop import PermissionDecision, run_loop
@@ -287,7 +288,7 @@ async def test_harness_drive_catches_protocol_and_storage_errors_and_releases_lo
         FakeAdapter(steps=[AssistantDone(text="Should not run.", finish_reason="stop")]),
         store=store,
     )
-    stream = harness.stream_turn("s_proto", "next question")
+    stream = chat(harness, "s_proto", "next question")
     events = [ev async for ev in stream]
     assert len(events) == 1
     assert isinstance(events[0], TurnEndEvent)
@@ -438,11 +439,11 @@ async def test_tui_worker_catches_unexpected_stream_error_and_stays_usable(tmp_p
             )
             self.should_explode = True
 
-        def stream_turn(self, session_id: str, user_input: str, **kwargs: Any) -> Any:
+        def execute_turn(self, session_id: str, user_input: str, **kwargs: Any) -> Any:
             if self.should_explode:
                 self.should_explode = False
-                raise RuntimeError("unexpected stream_turn boom")
-            return super().stream_turn(session_id, user_input, **kwargs)
+                raise RuntimeError("unexpected execute_turn boom")
+            return super().execute_turn(session_id, user_input, **kwargs)
 
     harness = _ExplodingHarness(tmp_path)
     app = SmallestAgentApp(harness=harness)
@@ -455,7 +456,7 @@ async def test_tui_worker_catches_unexpected_stream_error_and_stays_usable(tmp_p
 
         chat_text = " ".join(" ".join(line.text for line in app.query_one("#chat-log", RichLog).lines).split())
         assert "[Error]" in chat_text
-        assert "unexpected stream_turn boom" in chat_text
+        assert "unexpected execute_turn boom" in chat_text
         assert str(app.query_one("#streaming-preview", Static).content) == ""
         assert app.current_session_id not in app._active_streams
 

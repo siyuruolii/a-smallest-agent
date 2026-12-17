@@ -30,7 +30,7 @@ uv run asa
 - **TUI**：`uv run asa` / `uv run asa tui`（支持 `--cwd`、`--session`、`--profile`、`--demo`；快捷键 `Ctrl+N` 新建会话、`F2` 切换模型、`Ctrl+,` 打开设置、`Ctrl+X` 中断当前轮次、`Ctrl+Q` 退出）。
 - **CLI**：`uv run asa cli`（支持 `--cwd`、`--session`、`--title`、`--profile`、`--demo`；内置 `/new`、`/sessions`、`/switch`、`/history`、`/status`、`/model`、`/config`、`/help`、`/exit`，支持 `Ctrl+C` 协作取消）。
 - **配置与模型档**：`uv run asa config`（`--cli` 终端向导、`--show` 查看脱敏配置来源）、`uv run asa models`（`list` / `add` / `use <name>` / `remove <name>`）。
-- **兼容别名与编程入口**：`uv run smallest-agent` / `uv run smallest-agent-tui`，以及 [`AgentHarness.from_config()`](src/smallest_agent/harness.py)。
+- **兼容别名与编程入口**：`uv run smallest-agent` / `uv run smallest-agent-tui`，以及 [`driver.chat()`](src/smallest_agent/driver.py) / [`AgentHarness.from_config()`](src/smallest_agent/harness.py)。
 
 ### 2. 配置与测试
 
@@ -48,29 +48,40 @@ uv run pytest -m live
 
 ## 系统设计
 
-项目采用**五层严格单向无环架构**（子包最多 1 层深度，下层绝不反向导入上层）：
+### 一次 Turn 的端到端流转
 
 ```text
-config.py / types.py
-        ▲
-   ┌────┴────┐
-  llm/     tools/
-   └────┬────┘
-        ▲
- ┌──────┴──────┐
-runtime/    session/
- └──────┬──────┘
-        ▲
-harness.py / turn_stream.py
-        ▲
-       ui/
+用户输入 (ui/ TUI · CLI)
+  │
+  ▼
+driver.py::chat() / TurnStream  (统一流式运行入口 · 暴露 async for / cancel() / result)
+  │
+  ▼
+harness.py::AgentHarness  (持会话锁串行调度 · 有状态总控)
+  │
+  ├─ 1. 装配上下文 (prepare_turn_context → session/)
+  │     ├─ memory.py  ：从 memory.md 阈值召回记忆
+  │     └─ context.py ：读 session.jsonl / todos.json，拼装 <system-reminder> 与 AgentContext
+  │
+  ├─ 2. 驱动无状态循环 (execute_turn → runtime/loop.py::run_loop，受 MAX_STEPS 与 CancelToken 约束)
+  │     ├─ llm/ (OpenAIAdapter + ThinkStreamParser) ──▶ 流式产出 AssistantEvent
+  │     ├─ 若有 tool_calls：tool_pipeline.py ──▶ tools/ (9 个原子工具) ──▶ ToolResult 回到下一轮推理
+  │     └─ 全程向外流式产出 AgentEvent
+  │
+  └─ 3. 消费 AgentEvent 并收口
+        ├─ 实时渲染 ──▶ ui/ 展示思考、正文、工具状态与上下文水位
+        ├─ 记录追踪 ──▶ runtime/tracer.py 将非 delta 事件写入 traces.jsonl
+        └─ 持久化   ──▶ session/store.py 按闭合步写入 session.jsonl；
+                        轮末提取记忆至 memory.md，达水位或超窗时经 compaction.py 压缩
 ```
 
-- **核心 4 步 Loop 与流式解析**：[`run_loop()`](src/smallest_agent/runtime/loop.py) 作为无状态异步生成器执行「接收输入 → 流式推理与解析（[`ThinkStreamParser`](src/smallest_agent/llm/think_parser.py) 分离 `<think>`/`reasoning_content`、正文与 `tool_calls`）→ 4 阶段工具执行 Pipeline → 校验闭合或收敛」，受 `MAX_STEPS`（默认 `8`）与 `CancelToken` 3 检查点协作取消约束。详细契约见 [`docs/agent-loop.md`](docs/agent-loop.md)。
-- **工具注册与内置原子工具**：[`ToolRegistry`](src/smallest_agent/tools/registry.py) 在注册期强制执行静态扁平 Schema 守卫与五段式 `ToolPromptSpec` 规范，参数与执行异常均收敛为带 `error_code` 与 `hint` 的自愈 `ToolResult`。内置 9 个原子工具：`calculator`、`weather`、`search`、`list_docs`、`read_docs`、`todo_add`、`todo_list`、`todo_complete`、`todo_delete`。详细设计见 [`docs/tools.md`](docs/tools.md)。
-- **多 Session 隔离与状态重建**：所有会话状态按工作区与 `session_id` 隔离保存在 `<cwd>/.smallest-agent/sessions/<session_id>/{session.jsonl, memory.md, todos.json, traces.jsonl}`，由 [`TurnStream`](src/smallest_agent/turn_stream.py) 持会话锁串行驱动，并在 TUI 新建、切换或重启时完整重建历史、水位、待办与追踪。详细设计见 [`docs/context-and-session.md`](docs/context-and-session.md) 第 7 节。
-- **Context 管理与压缩策略**：遵循 Prefix-Cache-First 原则——创建会话时冻结 `SessionHeaderEntry.system_prompt`；用户输入与 `1:1` 配对的工具结果按 append-only 入窗；`thought` 显式不进入 `AssistantMessage` 与后续上下文（仅实时展示并写入 `traces.jsonl`）。每轮结束后达到 `0.75` 水位触发复用热前缀的 4 节增量结构化压缩（附带程序提取的 `DeterministicFacts`，失败则按原子轮次降级至 `0.50` 滑动窗口）；遇到模型返回 `CONTEXT_LENGTH_EXCEEDED` 时执行 1 次禁止滑动窗口的强制结构化压缩恢复。详细设计见 [`docs/context-and-session.md`](docs/context-and-session.md) 第 1–5 节。
-- **异常处理与执行 Trace**：[`OpenAIAdapter`](src/smallest_agent/llm/openai_adapter.py) 仅首包前退避重试，流中不重放；坏 JSONL 行与非关键钩子异常不阻断主对话；[`Tracer`](src/smallest_agent/runtime/tracer.py) 将非 delta 事件落盘至 `traces.jsonl`，[`ui/errors.py`](src/smallest_agent/ui/errors.py) 统一格式化中文可读错误。详细边界见 [`docs/agent-loop.md`](docs/agent-loop.md) 与 [`docs/context-and-session.md`](docs/context-and-session.md)。
+**分层边界（严格六层单向依赖，下层绝不反向导入上层）**：
+`config.py / types.py` ← `llm/` & `tools/` ← `runtime/` & `session/` ← `harness.py` ← `driver.py` ← `ui/`
+
+- **核心 Loop 与流式解析**：[`run_loop()`](src/smallest_agent/runtime/loop.py) 无状态执行 4 步循环（含 `MAX_STEPS=8` 与 `CancelToken` 3 检查点），[`ThinkStreamParser`](src/smallest_agent/llm/think_parser.py) 实时分离思考、正文与 `tool_calls`。详述见 [`docs/agent-loop.md`](docs/agent-loop.md)。
+- **工具体系**：[`ToolRegistry`](src/smallest_agent/tools/registry.py) 实施扁平 Schema 静态守卫与五段式 Prompt 规范，异常收敛为自愈 `ToolResult`；内置 `calculator`、`weather`、`search`、`list_docs`、`read_docs`、`todo_*` 共 9 个原子工具。详述见 [`docs/tools.md`](docs/tools.md)。
+- **多会话隔离与上下文压缩**：按 `<cwd>/.smallest-agent/sessions/<session_id>/` 隔离存储 `{session.jsonl, memory.md, todos.json, traces.jsonl}`；遵循 Prefix-Cache-First（冻结 `system_prompt`、`thought` 不入历史），支持 `0.75` 水位 4 节增量压缩、`0.50` 滑动窗口降级、超窗强制压缩恢复与 TUI 重启完整重建。详述见 [`docs/context-and-session.md`](docs/context-and-session.md)。
+- **异常处理与可观测性**：[`OpenAIAdapter`](src/smallest_agent/llm/openai_adapter.py) 仅首包前退避重试，流中不重放；损坏历史行与非关键钩子异常不阻断主对话；[`Tracer`](src/smallest_agent/runtime/tracer.py) 持久化执行追踪，[`ui/errors.py`](src/smallest_agent/ui/errors.py) 统一输出可读中文错误。
 
 ### 核心数据结构
 

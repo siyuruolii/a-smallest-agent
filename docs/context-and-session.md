@@ -176,7 +176,7 @@ class ContextSnapshot(BaseModel, frozen=True):
 
 ---
 
-## 4. 上下文压缩引擎与轮次间检查点（`session/` + `turn_stream.py`）
+## 4. 上下文压缩引擎与轮次间检查点（`session/` + `harness.py`）
 
 `session/` 内部按单一职责拆分为扁平兄弟模块，由 [`session/context.py`](../src/smallest_agent/session/context.py) 提供统一门面 `WindowContextBuilder` 与向后兼容重导出：
 - [`session/tokens.py`](../src/smallest_agent/session/tokens.py)：CJK/ASCII Token 估算与基于实测 `usage` 的比例标定；
@@ -186,14 +186,14 @@ class ContextSnapshot(BaseModel, frozen=True):
 
 ### 4.1 依赖倒置与五层边界守卫
 
-为保持仓库强制的单向无环分层（`session/*.py` 严禁导入 `llm/`、`runtime/`、`harness.py`、`turn_stream.py` 或 `ui/`），在 [`compaction.py`](../src/smallest_agent/session/compaction.py) 定义窄口协议 `CompactionRunner`（由 `context.py` 与 `session/__init__.py` 重导出）：
+为保持仓库强制的单向无环分层（`session/*.py` 严禁导入 `llm/`、`runtime/`、`harness.py`、`driver.py` 或 `ui/`），在 [`compaction.py`](../src/smallest_agent/session/compaction.py) 定义窄口协议 `CompactionRunner`（由 `context.py` 与 `session/__init__.py` 重导出）：
 
 ```python
 class CompactionRunner(Protocol):
     async def compact(self, req: LLMRequest) -> str: ...
 ```
 
-- 由 [`turn_stream.py`](../src/smallest_agent/turn_stream.py) 提供薄适配器 `AdapterCompactionRunner(adapter, timeout_s=...)`（并在 [`harness.py`](../src/smallest_agent/harness.py) 重导出），复用 `ProviderAdapter.stream(req)` 聚合 `TextDelta` / `AssistantDone.text`（超时或 `ProviderError` 透传交由压缩引擎收敛处理）。
+- 由 [`harness.py`](../src/smallest_agent/harness.py) 提供薄适配器 `AdapterCompactionRunner(adapter, timeout_s=...)`，复用 `ProviderAdapter.stream(req)` 聚合 `TextDelta` / `AssistantDone.text`（超时或 `ProviderError` 透传交由压缩引擎收敛处理）。
 
 ### 4.2 常规压缩检查点：严格放在「轮次之间」（Turn Boundary）
 
@@ -317,7 +317,7 @@ OpenAIAdapter._classify_exception()
          (绝不在 Adapter 层原样重试)
   │
   ▼ [run_loop() 发出 StepEnd(outcome="error") → TurnEnd(status="error", error=ErrorInfo("CONTEXT_LENGTH_EXCEEDED"))]
-TurnStream 拦截（且 _persist_closed_step 因 outcome="error" 未写半截步骤，磁盘干净）
+AgentHarness 拦截（且 _persist_closed_step 因 outcome="error" 未写半截步骤，磁盘干净）
   │
   ├──▶ 若本轮已尝试过强制压缩 (forced_compaction_attempted == True):
   │      └── 终止恢复，收敛为 TurnStatus="error" (code="CONTEXT_OVERFLOW_COMPACTION_FAILED")
@@ -339,8 +339,8 @@ TurnStream 拦截（且 _persist_closed_step 因 outcome="error" 未写半截步
 
 1. **[`llm/openai_adapter.py`](../src/smallest_agent/llm/openai_adapter.py)**：
    - 在 `_classify_exception()` 中，对 `openai.BadRequestError` / `openai.UnprocessableEntityError` / HTTP `400, 413, 422` 检查响应体 `code` 与错误消息模式（`context_length_exceeded`、`maximum context length`、`prompt is too long`、`too many tokens`、`exceeds the context window`、`input.*too long` 等），归一化为 `ProviderError(code="CONTEXT_LENGTH_EXCEEDED", message=..., retryable=False, partial=False)`。
-2. **[`turn_stream.py`](../src/smallest_agent/turn_stream.py)**：
-   - 由于 `TurnStream` 持有当前 `Turn` 已闭合步骤的持久化记录，且 `outcome == "error"` 时 `_persist_closed_step()` 不会向 `session.jsonl` 写入失败那一步的半截消息，因此磁盘和上下文随时处于可安全重入状态。
+2. **[`harness.py`](../src/smallest_agent/harness.py)**：
+   - 由于 `AgentHarness.execute_turn()` 持有当前 `Turn` 已闭合步骤的持久化记录，且 `outcome == "error"` 时 `_persist_closed_step()` 不会向 `session.jsonl` 写入失败那一步的半截消息，因此磁盘和上下文随时处于可安全重入状态。
    - **避免冗余写入 `UserMessage`**：若失败发生在第 1 步，强制压缩恢复重试时直接重建上下文即可，不重复追加第二条 `MessageEntry(UserMessage)`。
    - **明确报错边界**：若强制压缩失败（包含当前无历史轮次可压），构造可读中文错误 `ErrorInfo(code="CONTEXT_OVERFLOW_COMPACTION_FAILED", message=...)` 并发出终态 `TurnEndEvent`，绝不降级成静默截断。
 3. **前端可读报错展示（[`ui/errors.py`](../src/smallest_agent/ui/errors.py)、[`ui/tui.py`](../src/smallest_agent/ui/tui.py) 与 [`ui/cli.py`](../src/smallest_agent/ui/cli.py)）**：
@@ -375,17 +375,17 @@ TurnStream 拦截（且 _persist_closed_step 因 outcome="error" 未写半截步
 
 ### 6.3 会话记忆文件（`memory.md`）的写入与阈值召回（`session/memory.py`）
 
-对应实现位于 [`src/smallest_agent/session/memory.py`](../src/smallest_agent/session/memory.py)、[`src/smallest_agent/session/store.py`](../src/smallest_agent/session/store.py) 与 [`src/smallest_agent/turn_stream.py`](../src/smallest_agent/turn_stream.py)：
+对应实现位于 [`src/smallest_agent/session/memory.py`](../src/smallest_agent/session/memory.py)、[`src/smallest_agent/session/store.py`](../src/smallest_agent/session/store.py) 与 [`src/smallest_agent/harness.py`](../src/smallest_agent/harness.py)：
 
 1. **独立存储与人工可编辑格式**：
    - 会话记忆独立存储在 `<cwd>/.smallest-agent/sessions/<session_id>/memory.md`，按 `session_id` 隔离，不再混写入 `session.jsonl`。
    - 用户可直接编辑增删改条目、标题或 HTML 注释；无前缀的普通 Markdown 列表行（如 `- 偏好用 uv 跑测试`）也可被 `parse_memory_markdown()` 解析，自动追加写入采用原子替换并保留用户原有内容。
    - **职责分层**：`memory.md` 仅保存用户事实与偏好；任务待办由 `todos.json` 维护，已读文件/路径/工具键值锚点由压缩尾部 `DeterministicFacts` 承接。
 2. **写入时机与提取规则（每轮收尾阶段）**：
-   - 触发位置：位于 `TurnStream._drive()` 收到本轮终态 `TurnResult` 之后、执行轮次间压缩与发出 `TurnEndEvent` 之前，以 best-effort 方式调用 `LightweightMemoryManager.record_turn()`（失败不阻断主对话）。
+   - 触发位置：位于 `AgentHarness.execute_turn()` 收到本轮终态 `TurnResult` 之后、执行轮次间压缩与发出 `TurnEndEvent` 之前，以 best-effort 方式调用 `LightweightMemoryManager.record_turn()`（失败不阻断主对话）。
    - 提取规则：仅当 `TurnResult.status` 不为 `error` 且不为 `interrupted` 时，检查 `user_input` 是否包含记忆线索词（中文如 `记住`、`偏好`、`以后`、`我是`、`我叫`、`习惯`、`别忘了`、`务必`；英文如 `remember`、`prefer`、`preference`、`always`、`from now on`、`my name is`、`i am` / `i'm`）。命中后按归一化文本去重并截断（默认 `max_content_chars=280`），以 `- [user_input | <ISO-timestamp>] <content>` 原子追加写入 `memory.md`。
 3. **召回时机与阈值算法（每轮执行前）**：
-   - 触发位置：位于 `TurnStream._prepare_turn_context()` 获取当前会话锁并确保 `SessionHeaderEntry` 存在之后、构建当轮 `UserMessage` 与 `AgentContext` 之前，调用 `LightweightMemoryManager.recall(session_id, user_input, store=self._store)`。
+   - 触发位置：位于 `AgentHarness.execute_turn()` 获取当前会话锁后调用 `prepare_turn_context()` 时，在确保 `SessionHeaderEntry` 存在之后、构建当轮 `UserMessage` 与 `AgentContext` 之前，调用 `LightweightMemoryManager.recall(session_id, user_input, store=self.store)`。
    - 评分与截断：
      1. 解析 `memory.md` 并按归一化文本去重（后出现条目覆盖前一条重复项）；
      2. 对 `user_input` 与每条 `MemoryItem.content` 提取去噪关键词（过滤英文停用词，中文按虚词切分后提取双字 bigram 并过滤常见套话）；

@@ -23,7 +23,8 @@ from smallest_agent.config import (
     needs_initial_setup,
     overridden_global_keys,
 )
-from smallest_agent.harness import AgentHarness, TurnStream
+from smallest_agent.driver import TurnStream, chat
+from smallest_agent.harness import AgentHarness
 from smallest_agent.types import (
     AssistantEndEvent,
     ContextCompactedEvent,
@@ -601,7 +602,7 @@ class SmallestAgentApp(App[None]):
                 chat_log.write(f"User: {user_input}")
                 self._render_status_bar(session_id, "Running")
 
-            stream = self.harness.stream_turn(session_id, user_input)
+            stream = chat(self.harness, session_id, user_input)
             self._active_streams[session_id] = stream
             async for event in stream:
                 is_visible = session_id == self.current_session_id

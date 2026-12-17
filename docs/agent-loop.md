@@ -5,7 +5,7 @@
 ## 1. 架构概述与核心设计原则
 
 - **无状态 Agent Loop（`runtime/loop.py` + `runtime/tool_pipeline.py`）**：核心循环实现为无状态异步生成器（`AsyncIterator[AgentEvent]`），仅接收外部组装好的只读 `AgentContext`、窄口 `ProviderAdapter`、工具注册表 `ToolRegistry` 与协作式 `CancelToken`。`loop.py` 不持有会话状态，不执行任何磁盘 I/O。
-- **有状态编排层（`harness.py` + `turn_stream.py`）**：作为 CLI、TUI 与集成测试的唯一运行时入口，负责按 `session_id` 组装上下文（读取 `SessionEntry` 重建窗口、召回记忆并生成 `<system-reminder>`）、驱动 `loop.py`、执行轮次间压缩与超窗强制压缩恢复、将瞬时事件转发给前端，同时在内部统一收口 `traces.jsonl` 记录与 `session.jsonl` 持久化。
+- **有状态编排层（`harness.py`）与流式驱动入口（`driver.py`）**：`driver.py` 提供统一运行入口 `chat()` / `run_chat()` 与极薄消费句柄 `TurnStream`（暴露 `async for`、`.cancel()` 与 `.result`），委托 `harness.py`（`AgentHarness`）执行单轮编排；`AgentHarness` 负责持会话锁、通过 `prepare_turn_context()` 组装上下文（读取 `SessionEntry` 重建窗口、召回记忆并生成 `<system-reminder>`）、调用 `loop.py`（`execute_turn()`）、执行轮次间压缩与超窗强制压缩恢复、向前端转发瞬时事件，并在内部统一收口 `traces.jsonl` 记录与 `session.jsonl` 持久化。
 - **窄口 Provider Adapter（`llm/`）**：屏蔽不同 LLM Provider 的流式差异，将原始流式分片翻译为统一的助手事件流 `AssistantEvent`；`loop.py` 进一步将 `AssistantEvent` 与工具执行生命周期封装为对称的运行时事件流 `AgentEvent`。
 - **瞬时事件与持久化事实分离**：`AgentEvent` 仅在内存中流转，驱动实时 UI 与过程追踪；最终持久化事实统一封装为 append-only 的 `SessionEntry` 写入 `session.jsonl`，重启时据此重建上下文窗口并支持前端按 `entry.type` 过滤渲染。
 
@@ -13,7 +13,7 @@
 
 ## 2. 分层架构与模块边界
 
-强制执行 5 层严格单向无环依赖（下层绝不反向 import 上层，包结构最多 1 层子目录）：
+强制执行严格单向无环依赖（下层绝不反向 import 上层，包结构最多 1 层子目录）：
 
 ```text
 config.py / types.py
@@ -26,7 +26,9 @@ config.py / types.py
 runtime/    session/
  └──────┬──────┘
         ▲
-harness.py / turn_stream.py
+   harness.py
+        ▲
+    driver.py
         ▲
        ui/
 ```
@@ -62,8 +64,8 @@ src/smallest_agent/
 │   ├── reminders.py           # <system-reminder> 组装器（记忆、待办、异常边界、滑动窗口降级）
 │   ├── compaction.py          # 原子轮次切分、4 节增量结构化压缩与滑动窗口降级
 │   └── memory.py              # LightweightMemoryManager 轻量记忆提取与关键词+时效性召回
-├── harness.py                 # 唯一有状态编排入口（AgentHarness）与兼容重导出
-├── turn_stream.py             # TurnStream 执行驱动、会话锁、落盘、轮次间压缩与超窗强制恢复
+├── harness.py                 # 有状态编排器（AgentHarness：上下文装配、驱动 loop、落盘、轮次间压缩与超窗强制恢复）
+├── driver.py                  # 顶层流式运行入口（chat / run_chat / 极薄 TurnStream 取消句柄）
 └── ui/
     ├── errors.py              # 可读错误、压缩分割线与工具结束行格式化原语
     ├── cli.py                 # 薄 async CLI 适配器（多会话命令、Ctrl+C 协作取消）
@@ -78,13 +80,14 @@ src/smallest_agent/
 | 模块 | 允许依赖 | 严禁导入 |
 |---|---|---|
 | `config.py` / `types.py` | 标准库、`pydantic`、`pydantic-settings` | 任何上层业务模块 |
-| `llm/` | `config.py`、`types.py`、`openai`（仅 `openai_adapter.py`） | `tools/`、`runtime/`、`session/`、`harness.py`、`turn_stream.py`、`ui/` |
-| `tools/` | `config.py`、`types.py` | `llm/`、`runtime/`、`session/`、`harness.py`、`turn_stream.py`、`ui/` |
-| `runtime/loop.py`、`tool_pipeline.py` | `types.py`、`llm/base.py`、`tools/base.py`、`tools/registry.py` | `openai`、`session/`、`runtime/tracer.py`、`harness.py`、`turn_stream.py`、`ui/` |
-| `runtime/tracer.py` | `types.py` | `llm/`、`tools/`、`session/`、`harness.py`、`turn_stream.py`、`ui/` |
-| `session/` | `config.py`、`types.py` | `llm/`、`tools/`、`runtime/`、`harness.py`、`turn_stream.py`、`ui/` |
-| `harness.py` / `turn_stream.py` | `config.py`、`types.py`、`llm/`、`tools/`、`runtime/`、`session/` | `ui/` |
-| `ui/` | `harness.py`、`config.py`、`types.py` | `openai`、`llm/`、`tools/`、`runtime/`、`session/` |
+| `llm/` | `config.py`、`types.py`、`openai`（仅 `openai_adapter.py`） | `tools/`、`runtime/`、`session/`、`harness.py`、`driver.py`、`ui/` |
+| `tools/` | `config.py`、`types.py` | `llm/`、`runtime/`、`session/`、`harness.py`、`driver.py`、`ui/` |
+| `runtime/loop.py`、`tool_pipeline.py` | `types.py`、`llm/base.py`、`tools/base.py`、`tools/registry.py` | `openai`、`session/`、`runtime/tracer.py`、`harness.py`、`driver.py`、`ui/` |
+| `runtime/tracer.py` | `types.py` | `llm/`、`tools/`、`session/`、`harness.py`、`driver.py`、`ui/` |
+| `session/` | `config.py`、`types.py` | `llm/`、`tools/`、`runtime/`、`harness.py`、`driver.py`、`ui/` |
+| `harness.py` | `config.py`、`types.py`、`llm/`、`tools/`、`runtime/`、`session/` | `driver.py`、`ui/` |
+| `driver.py` | `harness.py`、`types.py` | `openai`、`llm/`、`tools/`、`runtime/`、`session/`、`ui/` |
+| `ui/` | `driver.py`、`harness.py`、`config.py`、`types.py` | `openai`、`llm/`、`tools/`、`runtime/`、`session/` |
 
 ---
 
@@ -156,7 +159,7 @@ class ToolContext(BaseModel, frozen=True):
     cwd: Path
 
 class AgentContext(BaseModel, frozen=True):
-    """由 harness/turn_stream 组装并传入无状态 loop.py 的只读运行时快照。"""
+    """由 harness.py::AgentHarness.prepare_turn_context 组装并传入无状态 loop.py 的只读运行时快照。"""
     turn_id: str
     system_prompt: str                        # 会话级冻结 system_prompt 快照
     history: list[Message]                    # append-only 历史消息（含生效压缩锚点）
@@ -172,7 +175,7 @@ class AgentContext(BaseModel, frozen=True):
 ```
 
 - **`CancelToken`**：封装 `asyncio.Event`，提供 `cancel()`、`is_cancelled` 与 `async def wait()`，供 `loop.py` 在安全检查点协作响应中断。
-- **`TurnStream`**（位于 `turn_stream.py`，由 `harness.py` 重导出）：由 `AgentHarness.stream_turn()` 返回的消费句柄，实现 `AsyncIterator[AgentEvent]`，同时暴露 `.cancel()` 与结束后的 `.result: TurnResult | None`。
+- **`TurnStream` 与 `chat()`**（位于 `driver.py`）：由 `chat(harness, session_id, user_input)` 返回的极薄消费句柄，实现 `AsyncIterator[AgentEvent]`，暴露 `.cancel()` 与结束后的 `.result: TurnResult | None`，底层委托 `AgentHarness.execute_turn()` 执行。
 
 ---
 
@@ -182,7 +185,7 @@ class AgentContext(BaseModel, frozen=True):
 Provider Raw Chunks
    ──[ProviderAdapter 窄口]──▶  AssistantEvent (4 种)
    ──[无状态 loop.py]─────────▶  AgentEvent (严格对称的生命周期树 + 流式增量)
-   ──[turn_stream.py]─────────▶  ① 实时 yield 给 CLI/TUI  ② 写 traces.jsonl  ③ 固化 SessionEntry
+   ──[harness.py]────────────▶  ① 写 traces.jsonl  ② 固化 SessionEntry  ③ yield 经 driver.py 给 CLI/TUI
 ```
 
 ### 4.1 Layer 1：`ProviderAdapter` 与 `AssistantEvent`
@@ -203,7 +206,7 @@ class ProviderAdapter(Protocol):
 传输异常通过 `ProviderError(code, message, retryable, partial)` 抛出：
 - **首包前失败**（连接失败、首字超时、HTTP 429/5xx，未产出任何 `AssistantEvent`）：Adapter 内做可响应取消的指数退避重试，对上层透明。
 - **流中失败**（已吐出 ≥1 个 delta 后断流或超时）：**绝不静默重试**（防止 UI 文本重复/错乱），直接抛出 `ProviderError(retryable=False, partial=True)` 交由 `loop.py` 优雅收敛为终态错误事件。
-- **上下文超限**（HTTP 400/413/422 且匹配 `context_length_exceeded` 等模式）：归一化为 `ProviderError(code="CONTEXT_LENGTH_EXCEEDED", retryable=False, partial=False)`，由 `TurnStream` 触发强制结构化压缩恢复。
+- **上下文超限**（HTTP 400/413/422 且匹配 `context_length_exceeded` 等模式）：归一化为 `ProviderError(code="CONTEXT_LENGTH_EXCEEDED", retryable=False, partial=False)`，由 `AgentHarness.execute_turn()` 触发强制结构化压缩恢复。
 
 ### 4.2 Layer 2：`run_loop()` 与对称的 `AgentEvent` 生命周期树
 
@@ -212,7 +215,7 @@ class ProviderAdapter(Protocol):
 生命周期范围严格成对闭合（`Start` ↔ `End`）：
 
 ```text
-TurnStartEvent(session_id, user_message, recalled_memories)       # 由 turn_stream.py 发出
+TurnStartEvent(session_id, user_message, recalled_memories)       # 由 harness.py 发出
   ├── StepStartEvent(step)
   │     ├── AssistantStartEvent()
   │     │     ├── ThinkingDeltaEvent(delta)*                      # 瞬时流式片段
@@ -224,7 +227,7 @@ TurnStartEvent(session_id, user_message, recalled_memories)       # 由 turn_str
   │     ├── ToolEndEvent(call, result, duration_ms, skipped=False)
   │     └── ...（同一步的其余工具，默认顺序执行）
   └── StepEndEvent(step, outcome, duration_ms)                    # outcome: continue | completed | max_steps | interrupted | error
-ContextCompactedEvent(mode, trigger, revision, ...)               # 触发压缩时由 turn_stream.py 发出
+ContextCompactedEvent(mode, trigger, revision, ...)               # 触发压缩时由 harness.py 发出
 TurnEndEvent(result: TurnResult, error: ErrorInfo | None)         # 唯一保证发出的终态事件
 ```
 
@@ -266,13 +269,13 @@ TurnEndEvent(result: TurnResult, error: ErrorInfo | None)         # 唯一保证
 
 ---
 
-## 6. 持久化事实模型（`SessionEntry`）与 `TurnStream` 编排
+## 6. 持久化事实模型（`SessionEntry`）与 `AgentHarness` 编排
 
 ### 6.1 三类数据载体的职责区分
 
 | 载体 | 性质与生命周期 | 存储文件 | 消费者 |
 |---|---|---|---|
-| **`AgentEvent`** | 瞬时内存流式事件 | 不落盘（仅内存中流转） | CLI/TUI 实时渲染；`TurnStream` 据此驱动 Trace 与 Entry 固化 |
+| **`AgentEvent`** | 瞬时内存流式事件 | 不落盘（仅内存中流转） | `AgentHarness` 据此驱动 Trace 与 Entry 固化，并经 `driver.py::TurnStream` 实时输出给 CLI/TUI |
 | **`TraceRecord`** | 运行时诊断日志（含 `thought`、耗时、usage） | `<cwd>/.smallest-agent/sessions/<sid>/traces.jsonl` | 问题排查、TUI Inspector 面板（默认跳过逐 token delta，写入 `OSError` 静默降级） |
 | **`SessionEntry`** | **最终持久化事实**（append-only 事件日志） | `<cwd>/.smallest-agent/sessions/<sid>/session.jsonl` | ① 重启后重建上下文窗口；② UI 按类型过滤展示对话历史 |
 
@@ -286,9 +289,9 @@ TurnEndEvent(result: TurnResult, error: ErrorInfo | None)         # 唯一保证
 
 （人类可编辑的会话记忆 `MemoryItem` 独立存放在同级 `<cwd>/.smallest-agent/sessions/<sid>/memory.md`，不写入 `session.jsonl`。）
 
-### 6.3 `TurnStream` 持久化时机与并发保护
+### 6.3 `AgentHarness` 持久化时机与并发保护
 
-- `AgentHarness` 按 `session_id` 分配独立 `asyncio.Lock`（`TurnStream` 持有直到轮次彻底收尾或异常释放），保证同一 `session_id` 串行写入，不同会话并发隔离。
+- `AgentHarness` 按 `session_id` 分配独立 `asyncio.Lock`（`execute_turn()` 持有直到轮次彻底收尾、异常或 `TurnStream.aclose()` 退出释放），保证同一 `session_id` 串行写入，不同会话并发隔离。
 - **固化节奏**：
   - `TurnStartEvent`：立即将含 `reminders` 的 `MessageEntry(UserMessage)` 追加写入 `session.jsonl`（若为新会话先写入 `SessionHeaderEntry`）。
   - `StepEndEvent`（仅 `outcome != "error"`）：将本步已闭合的 `[AssistantMessage, *ToolMessages]` 作为 `MessageEntry` 批量追加写入 `session.jsonl`，保证磁盘上任何时刻的 `tool_call` 与 `tool_result` 都是完整配对的。

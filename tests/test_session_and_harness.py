@@ -12,7 +12,8 @@ import pytest
 from pydantic import Field
 
 from smallest_agent.config import load_config
-from smallest_agent.harness import AgentHarness, TurnStream
+from smallest_agent.driver import TurnStream, chat, run_chat
+from smallest_agent.harness import AgentHarness, PreparedTurn
 from smallest_agent.llm.base import ProviderError
 from smallest_agent.llm.fake_adapter import FakeAdapter
 from smallest_agent.runtime.tracer import DELTA_EVENT_TYPES, Tracer
@@ -329,7 +330,7 @@ async def test_cooperative_mid_tool_cancel_via_turn_stream_and_followup(tmp_path
     )
     harness = AgentHarness(tmp_path, adapter, registry=registry)
 
-    stream = harness.stream_turn("sess_cancel", "执行阻塞工具")
+    stream = chat(harness, "sess_cancel", "执行阻塞工具")
     assert isinstance(stream, TurnStream)
 
     async def _cancel_after_start() -> None:
@@ -568,7 +569,7 @@ def test_slice5_one_way_dependency_boundaries() -> None:
         "smallest_agent.tools",
         "smallest_agent.runtime",
         "smallest_agent.harness",
-        "smallest_agent.turn_stream",
+        "smallest_agent.driver",
         "smallest_agent.ui",
     )
     for py_file in sorted(session_dir.glob("*.py")):
@@ -580,7 +581,7 @@ def test_slice5_one_way_dependency_boundaries() -> None:
     runtime_forbidden = (
         "smallest_agent.session",
         "smallest_agent.harness",
-        "smallest_agent.turn_stream",
+        "smallest_agent.driver",
         "smallest_agent.ui",
     )
     for py_file in sorted(runtime_dir.glob("*.py")):
@@ -593,11 +594,23 @@ def test_slice5_one_way_dependency_boundaries() -> None:
                     f"tracer.py must not import {imp}"
                 )
 
-    for module_name in ("harness.py", "turn_stream.py"):
-        for imp in _extract_imports(pkg_root / module_name):
-            assert not imp.startswith("smallest_agent.ui"), (
-                f"{module_name} must not import {imp}"
-            )
+    for imp in _extract_imports(pkg_root / "harness.py"):
+        assert not imp.startswith(("smallest_agent.driver", "smallest_agent.ui")), (
+            f"harness.py must not import {imp}"
+        )
+
+    driver_forbidden = (
+        "openai",
+        "smallest_agent.llm",
+        "smallest_agent.tools",
+        "smallest_agent.runtime",
+        "smallest_agent.session",
+        "smallest_agent.ui",
+    )
+    for imp in _extract_imports(pkg_root / "driver.py"):
+        assert not imp.startswith(driver_forbidden), (
+            f"driver.py must not import {imp}"
+        )
 
 
 def test_harness_accepts_config_overrides_and_reads_empty_traces(tmp_path: Path) -> None:
@@ -710,7 +723,7 @@ async def test_abnormal_previous_turn_reminders_for_error_max_steps_and_interrup
         ]
     )
     harness_int = AgentHarness(tmp_path, adapter_int, registry=registry)
-    stream = harness_int.stream_turn("s_abn_int", "Block")
+    stream = chat(harness_int, "s_abn_int", "Block")
 
     async def _do_cancel() -> None:
         await started.wait()
@@ -925,9 +938,9 @@ def test_corrupted_todos_json_degrades_gracefully_and_no_private_context_imports
     assert store.load_todos_snapshot("s_corrupt_bytes") == []
     assert store.load_session_state("s_corrupt_bytes").todos == []
 
-    # Verify harness.py and turn_stream.py never import private (`_`-prefixed) symbols from session.context.
+    # Verify harness.py and driver.py never import private (`_`-prefixed) symbols from session.context.
     pkg_root = Path(__file__).resolve().parents[1] / "src" / "smallest_agent"
-    for module_name in ("harness.py", "turn_stream.py"):
+    for module_name in ("harness.py", "driver.py"):
         mod_path = pkg_root / module_name
         tree = ast.parse(mod_path.read_text(encoding="utf-8"), filename=str(mod_path))
         for node in ast.walk(tree):
@@ -936,3 +949,54 @@ def test_corrupted_todos_json_degrades_gracefully_and_no_private_context_imports
                     assert not alias.name.startswith("_"), (
                         f"{module_name} must not import private symbol {alias.name} from session.context"
                     )
+
+
+async def test_driver_chat_run_chat_prepare_context_and_aclose_releases_lock(
+    tmp_path: Path,
+) -> None:
+    started = asyncio.Event()
+    release = asyncio.Event()
+    registry = build_default_registry()
+    registry.register(_BlockingTool(started, release))
+
+    tc_block = ToolCall(
+        id="tc_aclose",
+        name="blocking_step",
+        arguments={"label": "wait"},
+        raw_arguments='{"label":"wait"}',
+    )
+    adapter = FakeAdapter(
+        steps=[
+            AssistantDone(text="", tool_calls=[tc_block], finish_reason="tool_calls"),
+            AssistantDone(text="Done after aclose.", finish_reason="stop"),
+            AssistantDone(text="Run chat complete.", finish_reason="stop"),
+        ]
+    )
+    harness = AgentHarness(tmp_path, adapter, registry=registry)
+
+    # 1. Explicit prepare_turn_context seam returns PreparedTurn with AgentContext
+    prepared = harness.prepare_turn_context("s_prep", "Inspect context", turn_id="t_prep")
+    assert isinstance(prepared, PreparedTurn)
+    assert prepared.context.turn_id == "t_prep"
+    assert prepared.context.user_input == "Inspect context"
+    assert prepared.turn_start.turn_id == "t_prep"
+
+    # 2. Early aclose() on driver.chat() unwinds execute_turn and releases session lock
+    stream = chat(harness, "s_aclose", "Start blocking")
+    seen_types: list[str] = []
+    async for ev in stream:
+        seen_types.append(ev.type)
+        if ev.type == "tool_start":
+            await stream.aclose()
+            break
+    assert "tool_start" in seen_types
+
+    # Subsequent run_chat() on same session_id acquires the lock without deadlocking
+    res1, evs1 = await run_chat(harness, "s_aclose", "Next turn")
+    assert res1.status == "completed"
+    assert res1.final_answer == "Done after aclose."
+    assert isinstance(evs1[-1], TurnEndEvent)
+
+    res2, _ = await run_chat(harness, "s_aclose", "Third turn")
+    assert res2.status == "completed"
+    assert res2.final_answer == "Run chat complete."

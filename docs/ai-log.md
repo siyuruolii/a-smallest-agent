@@ -13,7 +13,7 @@
      > 先来看agent loop的实现，首先agent本身无状态，用一个harness.py组装运行时所需的上下文，再将上下文传递给loop.py执行loop。loop是一个异步生成器，将agent运行时的事件yield出去，供前端，session持久化或者trace消费。为了屏蔽不同provider之间的差异，用一个adapter作为窄口，将底层的llm的流式片段转换成助手事件，进一步将助手事件转换成agent运行时事件。
    - **AI 解决**：
      - 确立五层严格单向无环架构，定义不可变 Pydantic v2 契约（[`src/smallest_agent/types.py`](../src/smallest_agent/types.py)）。
-     - 将 `ProviderAdapter`（[`llm/base.py`](../src/smallest_agent/llm/base.py)）约束为产出 `AssistantEvent` 的窄口，无状态异步生成器 [`run_loop()`](../src/smallest_agent/runtime/loop.py) 产出 `AgentEvent`，有状态上下文组装与落盘统一收口到 [`harness.py`](../src/smallest_agent/harness.py) / [`turn_stream.py`](../src/smallest_agent/turn_stream.py)。
+     - 将 `ProviderAdapter`（[`llm/base.py`](../src/smallest_agent/llm/base.py)）约束为产出 `AssistantEvent` 的窄口，无状态异步生成器 [`run_loop()`](../src/smallest_agent/runtime/loop.py) 产出 `AgentEvent`，有状态上下文组装与落盘统一收口到 [`harness.py`](../src/smallest_agent/harness.py)（初版拆分过 `turn_stream.py`，后重构收敛为 [`driver.py`](../src/smallest_agent/driver.py) 入口 → `harness.py` → `loop.py`）。
 
 2. **中途中断时的协议配对约束**
    - **原始 Prompt**：
@@ -66,7 +66,7 @@
      > 还有我要明确的是对于返回大内容的工具，比如read_docs，内容过多，本身工具结果就要截断，并告知llm发生了截断，被截断的内容如何继续读比如用游标；另外压缩的检查点放在轮次之间，也就是一对user和assistant+tool_result执行完之后；如果模型侧返回窗口过大则进行强制压缩，若强制压缩失败则报错，前端显示可读的报错内容
    - **AI 解决**：
      - [`tools/read_docs.py`](../src/smallest_agent/tools/read_docs.py) 实现 `max_chars=6000` 与 `max_lines` 预算截断，输出 `<line>:<char_offset>` 续读 `cursor`（`list_docs` 同步支持游标分页），配合 `ToolResult.to_llm_content(max_chars)` 一次性兜底。
-     - 常规压缩检查严格置于完整 Turn 落盘之后；[`llm/openai_adapter.py`](../src/smallest_agent/llm/openai_adapter.py) 将 400/413/422 超窗错误归一化为 `ProviderError(code="CONTEXT_LENGTH_EXCEEDED")`，[`turn_stream.py`](../src/smallest_agent/turn_stream.py) 执行 1 次禁止滑动窗口降级的强制结构化压缩（保护轮次 `2 -> 1 -> 0`）并重试；仍失败则经 [`ui/errors.py`](../src/smallest_agent/ui/errors.py) 输出可读中文报错 `CONTEXT_OVERFLOW_COMPACTION_FAILED`。
+     - 常规压缩检查严格置于完整 Turn 落盘之后；[`llm/openai_adapter.py`](../src/smallest_agent/llm/openai_adapter.py) 将 400/413/422 超窗错误归一化为 `ProviderError(code="CONTEXT_LENGTH_EXCEEDED")`，[`harness.py`](../src/smallest_agent/harness.py) 执行 1 次禁止滑动窗口降级的强制结构化压缩（保护轮次 `2 -> 1 -> 0`）并重试；仍失败则经 [`ui/errors.py`](../src/smallest_agent/ui/errors.py) 输出可读中文报错 `CONTEXT_OVERFLOW_COMPACTION_FAILED`。
 
 4. **代码审查后的根因修复**
    - **原始 Prompt**：
@@ -168,12 +168,12 @@
 
 ### 问题 2：OpenAI 流式请求重试导致 UI 重复吐字与超窗信号识别
 - **现象**：若依赖 `openai` SDK 默认重试，当流已吐出部分文本后断流或超时会导致前端重复吐字；而上下文超限错误（400/413/422）若被当成普通错误直接报错，会中断本可压缩恢复的长会话。
-- **解决**：在 [`src/smallest_agent/llm/openai_adapter.py`](../src/smallest_agent/llm/openai_adapter.py) 显式设置 `max_retries=0`，仅在 `yielded_any=False`（首包前）且为可重试异常（429/5xx/超时/连接异常）时做指数退避重试；流中故障抛出 `ProviderError(retryable=False, partial=True)`；上下文超限统一归一化为 `ProviderError(code="CONTEXT_LENGTH_EXCEEDED", retryable=False)` 交由 [`turn_stream.py`](../src/smallest_agent/turn_stream.py) 执行单次强制结构化压缩恢复。
+- **解决**：在 [`src/smallest_agent/llm/openai_adapter.py`](../src/smallest_agent/llm/openai_adapter.py) 显式设置 `max_retries=0`，仅在 `yielded_any=False`（首包前）且为可重试异常（429/5xx/超时/连接异常）时做指数退避重试；流中故障抛出 `ProviderError(retryable=False, partial=True)`；上下文超限统一归一化为 `ProviderError(code="CONTEXT_LENGTH_EXCEEDED", retryable=False)` 交由 [`harness.py`](../src/smallest_agent/harness.py) 执行单次强制结构化压缩恢复。
 - **验证**：[`tests/test_openai_adapter.py`](../tests/test_openai_adapter.py)、[`tests/test_overflow_and_errors.py`](../tests/test_overflow_and_errors.py)。
 
 ### 问题 3：单步多工具执行中途被取消时协议序列断裂
 - **现象**：模型在同一步返回 `[tc1, tc2, tc3]` 且执行到 `tc2` 时用户取消，若直接退出循环会导致持久化历史中 `tool_calls` 与 `ToolMessage` 数量不配对，下轮请求被服务端拒绝。
-- **解决**：在 [`src/smallest_agent/runtime/loop.py`](../src/smallest_agent/runtime/loop.py) 与 [`src/smallest_agent/runtime/tool_pipeline.py`](../src/smallest_agent/runtime/tool_pipeline.py) 中竞争 `CancelToken`：取消正在执行的 `tc2` 后，调用 `reconcile_interrupted_tool_calls()` 为 `tc2` 及未启动的 `tc3` 统一构造 `ToolResult(ok=False, output="", error_code="INTERRUPTED", error="用户中断", interrupted=True)`（未启动工具 `skipped=True` 且不发 `ToolStartEvent`）；[`turn_stream.py`](../src/smallest_agent/turn_stream.py) 仅在 `StepEndEvent`（非 `error` 步）且通过 `validate_protocol_sequence()` 校验后才批量落盘该步消息。
+- **解决**：在 [`src/smallest_agent/runtime/loop.py`](../src/smallest_agent/runtime/loop.py) 与 [`src/smallest_agent/runtime/tool_pipeline.py`](../src/smallest_agent/runtime/tool_pipeline.py) 中竞争 `CancelToken`：取消正在执行的 `tc2` 后，调用 `reconcile_interrupted_tool_calls()` 为 `tc2` 及未启动的 `tc3` 统一构造 `ToolResult(ok=False, output="", error_code="INTERRUPTED", error="用户中断", interrupted=True)`（未启动工具 `skipped=True` 且不发 `ToolStartEvent`）；[`harness.py`](../src/smallest_agent/harness.py) 仅在 `StepEndEvent`（非 `error` 步）且通过 `validate_protocol_sequence()` 校验后才批量落盘该步消息。
 - **验证**：[`tests/test_loop_slice2.py`](../tests/test_loop_slice2.py)、[`tests/test_session_and_harness.py`](../tests/test_session_and_harness.py)。
 
 ### 问题 4：动态历史裁剪击穿 KV Prefix Cache 与压缩后细节失真
@@ -187,7 +187,7 @@
 
 ### 问题 5：工具安全边界、坏行容错与多会话并发隔离
 - **现象**：数学求值禁用 `eval`；文档读取需拦截路径穿越与敏感目录；多会话并发不能写串 `todos.json` 或 `session.jsonl`；磁盘残留损坏 JSONL 行或非关键辅助钩子异常不应导致整个会话不可用。
-- **解决**：[`calculator.py`](../src/smallest_agent/tools/calculator.py) 采用 `ast.parse` 白名单求值；[`read_docs.py`](../src/smallest_agent/tools/read_docs.py) 强制 `cwd` 边界检查并跳过 `.git`/`.venv`/`.smallest-agent`/`.env`（保留 `.env.example`）；[`todo.py`](../src/smallest_agent/tools/todo.py) 按 `session_id` 隔离存储并加锁；[`session/store.py`](../src/smallest_agent/session/store.py) 与 [`runtime/tracer.py`](../src/smallest_agent/runtime/tracer.py) 跳过损坏 JSONL 行并容忍 Tracer 写入 `OSError`；[`turn_stream.py`](../src/smallest_agent/turn_stream.py) 为每个 `session_id` 持有独立 `asyncio.Lock` 并在异常路径确保锁释放与步骤完整收敛。
+- **解决**：[`calculator.py`](../src/smallest_agent/tools/calculator.py) 采用 `ast.parse` 白名单求值；[`read_docs.py`](../src/smallest_agent/tools/read_docs.py) 强制 `cwd` 边界检查并跳过 `.git`/`.venv`/`.smallest-agent`/`.env`（保留 `.env.example`）；[`todo.py`](../src/smallest_agent/tools/todo.py) 按 `session_id` 隔离存储并加锁；[`session/store.py`](../src/smallest_agent/session/store.py) 与 [`runtime/tracer.py`](../src/smallest_agent/runtime/tracer.py) 跳过损坏 JSONL 行并容忍 Tracer 写入 `OSError`；[`harness.py`](../src/smallest_agent/harness.py) 为每个 `session_id` 持有独立 `asyncio.Lock` 并在异常路径或 [`driver.py`](../src/smallest_agent/driver.py) `TurnStream.aclose()` 时确保锁释放与步骤完整收敛。
 - **验证**：[`tests/test_calculator.py`](../tests/test_calculator.py)、[`tests/test_tools_slice3.py`](../tests/test_tools_slice3.py)、[`tests/test_robustness.py`](../tests/test_robustness.py)。
 
 ### 问题 6：超窗强制压缩 Token 尺度错配与 `reminders` 重复装配
@@ -204,5 +204,5 @@
 
 ## 4. 校验状态（离线全量基线）
 
-- **离线自动化测试（`uv run pytest -q`）**：**`194 passed, 1 skipped`**（[`tests/test_live_smoke.py`](../tests/test_live_smoke.py) 在未传入 `-m live` 时默认跳过）。
+- **离线自动化测试（`uv run pytest -q`）**：**`195 passed, 1 skipped`**（[`tests/test_live_smoke.py`](../tests/test_live_smoke.py) 在未传入 `-m live` 时默认跳过）。
 - **真机冒烟测试（`uv run pytest -m live -v`）**：需显式启用 `-m live` 并配置有效 `OPENAI_API_KEY`。

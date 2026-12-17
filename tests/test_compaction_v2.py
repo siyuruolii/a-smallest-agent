@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 from smallest_agent.config import load_config
+from smallest_agent.driver import chat
 from smallest_agent.harness import AgentHarness
 from smallest_agent.llm.base import ProviderError
 from smallest_agent.llm.fake_adapter import FakeAdapter
@@ -790,7 +791,7 @@ async def test_interrupted_turn_skips_between_turn_compaction(tmp_path: Path) ->
         store=store,
         compaction_runner=_CountingRunner(),
     )
-    stream = harness.stream_turn("s_int", "Trigger interrupt at >= 75%")
+    stream = chat(harness, "s_int", "Trigger interrupt at >= 75%")
     events = []
     async for ev in stream:
         events.append(ev)
